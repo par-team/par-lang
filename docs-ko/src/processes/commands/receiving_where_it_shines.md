@@ -23,9 +23,9 @@ def Fibonacci =
   let (a) b = (0) 1
   in begin case {
     .close* => !
-    .next =>
+    .next => (a) do {
       let (a) b = (b) {a + b}
-      in (a) loop
+    } in loop
   }
 ```
 
