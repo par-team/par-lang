@@ -9,7 +9,9 @@
 
 ## 🚀 Get started with the [Book](https://par.run/book/)
 
-## 🛠️ [VSCode extension](https://marketplace.visualstudio.com/items?itemName=par-lang.par-vscode)
+## 🛠️ Editor Tooling
+ - **[VSCode extension](https://marketplace.visualstudio.com/items?itemName=par-lang.par-vscode)**
+ - **[KDE (Kate) Syntax Highlighting](https://codeberg.org/et_aliae/kde-highlight-par)**
 
 ## 📺 Videos
 
