@@ -103,9 +103,11 @@ import {
 dec Push : [List<Nat>, Nat] List<Nat>
 def Push = [stack, value] .item(value) stack
 
-let stack = *(1, 2, 3)
-stack->Push(4)
-// exactly the same as: let stack = Push(stack, 4)
+def Main : ! = do {
+  let stack = *(1, 2, 3)
+  stack->Push(4)
+  // exactly the same as: let stack = Push(stack, 4)
+} in !
 ```
 
 Pipes make destructuring commands pleasant too. Take a `Pop` function that
@@ -118,10 +120,12 @@ def Pop = [list] list.case {
   .item(x) xs => (.some x) xs,
 }
 
-let numbers = *(10, 20, 30)
-numbers->Pop[top]
-// top     : Option<Nat>
-// numbers : List<Nat>  -- now *(20, 30)
+def Main : ! = do {
+  let numbers = *(10, 20, 30)
+  numbers->Pop[top]
+  // top     : Option<Nat>
+  // numbers : List<Nat>  -- now *(20, 30)
+} in !
 ```
 
 Again, the command is just a prettier spelling of
