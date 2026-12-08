@@ -20,10 +20,10 @@ def Fibonacci =
   let (a) b = (0) 1
   in begin case {
     .close* => !
-    .next =>
-      let next = a + b in
+    .next => (a) do {
+      let next = a + b
       let (a) b = (b) next
-      in (a) loop
+    } in loop
   }
 
 def Main: ! = do {
