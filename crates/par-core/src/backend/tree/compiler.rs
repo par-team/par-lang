@@ -476,6 +476,10 @@ impl Compiler {
             .redexes
             .append(&mut core::mem::take(&mut self.lazy_redexes).into());
         self.net.assert_valid();
+        // The copy of the earlier packages is only needed while this one is normalized and checked.
+        // Keeping it would make each package hold all the ones before it (memory quadratic in the
+        // size of the program).
+        self.net.packages = Default::default();
         *self.id_to_package.get_mut(id).unwrap() = core::mem::take(&mut self.net);
         self.lazy_redexes = old_lazy_redexes;
         self.net = old_net;
