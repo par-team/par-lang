@@ -1,0 +1,25 @@
+module Arith
+
+import @core/Nat
+import @core/Debug
+
+def Main: ! = do {
+  let sum = 0
+  let i = 0
+  Nat.Repeat(300000).begin.case {
+    .end! => {}
+    .step rest => {
+      i += 1
+      if {
+        i < 150000 => {
+          sum += i * 3
+        }
+        else => {
+          sum += i * 2
+        }
+      }
+      rest.loop
+    }
+  }
+  Debug.Log(`Arith sum=#{sum}`)
+} in !

@@ -1,0 +1,149 @@
+module Binary
+
+import @core/Nat
+import @core/List
+import @core/Ordering
+import @core/Debug
+
+dec Quicksort: [type a, box [a] [a] (a) (a) Ordering, List<a>] List<a>
+def Quicksort = [type a, cmp, input] chan out: dual List<a> {
+    let suffix: List<a> = .end!
+	input.unfounded@outer
+	input.case {
+		.item(pivot) => {
+		}
+		.end => { out <> suffix }
+	}
+
+	let a = List.Builder(type a)
+	let b = List.Builder(type a)
+
+	input.begin@inner.case {
+		.item(i) => {
+			let (i) (pivot) res = cmp(i, pivot)
+			res.case {
+				.less => { b.add(i) }
+				.equal => { a.add(i) }
+				.greater => { a.add(i) }
+			}
+			input.loop@inner
+		}
+		.end => {
+			let suffix: List<a> = chan out {
+				let input = a.build
+				input.loop@outer
+			}
+			let suffix = .item (pivot) suffix
+			let input = b.build
+			input.loop@outer
+		}
+	}
+}
+
+type BNat = recursive either {
+    .i self
+    .o self
+    .e!
+}
+
+def Driver : recursive ! = !
+
+def FromNat : [Nat] BNat = [nat] chan out {
+    let acc = [x: BNat] x
+    Driver.unfounded
+    let mod = Nat.Mod(nat, 2)
+    let nat = nat / 2
+    let mod = mod == 1
+    if nat == 0 => {
+        out <> mod.case {
+            .true! => acc(.i .e!),
+            .false! => acc(.e!),
+        }
+    }
+    let acc = [u: BNat] mod.case {
+        .true! => acc(.i u),
+        .false! => acc(.o u),
+    }
+    Driver.loop
+}
+
+def ToNat : [BNat] Nat = [input] chan out {
+    let acc = 0
+    let mult = 1
+    input.begin.case {
+        .e => {
+            out <> acc
+        }
+        .i => {
+            let acc = acc + mult
+            let mult = mult * 2
+            input.loop
+        }
+        .o => {
+            let mult = mult * 2
+            input.loop
+        }
+    }
+}
+
+def Cmp : [BNat] [BNat] Ordering = [a] [b] chan out {
+    let current: Ordering = .equal!
+    a.begin@a
+    b.begin@b
+    a.case {
+        .i => {
+        b.case {
+            .i => { a.loop@a }
+            .o => { let current = .greater!; a.loop@a }
+            .e => { out <> .greater! }
+        }
+        }
+        .o => {
+        b.case {
+            .i => { let current = .less!; a.loop@a }
+            .o => { a.loop@a }
+            .e => { out <> .greater! }
+        }
+        }
+        .e => {
+        b.case {
+            .i => { out <> .less! }
+            .o => { out <> .less! }
+            .e => { out <> current }
+        }
+        }
+    }
+}
+
+dec ListMap : [type a, type b, List<a>, box [a] b] List<b>
+def ListMap = [type a, type b, list, f] list.begin.case {
+  .end! => .end!
+  .item(x) list => .item(f(x)) list.loop,
+}
+
+def Reverse: [type a, List<a>] List<a> = [type a, list] chan yield {
+	let tail: List<a> = .end!
+	list.begin.case {
+		.item(head) => {
+			let tail: List<a> = .item (head) tail
+			list.loop
+		}
+		.end => {
+			yield <> tail
+		}
+	}
+}
+
+def Main: ! = do {
+    let list = Nat.Range(0, 600)
+    let list = Reverse(type Nat, list)
+    let list = ListMap(type Nat, type BNat, list, box FromNat)
+    let list = Quicksort(type BNat, box [a] [b] (a) (b) Cmp(a, b), list)
+    let list = ListMap(type BNat, type Nat, list, box ToNat)
+    let count = 0
+    list.begin.case {
+        .item(h) => { count += 1; list.loop }
+        .end => {}
+    }
+    Debug.Log(`Binary count=#{count}`)
+} in !
