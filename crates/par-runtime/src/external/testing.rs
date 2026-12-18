@@ -7,12 +7,14 @@ use std::sync::Arc;
 use arcstr::ArcStr;
 use futures::task::{FutureObj, Spawn, SpawnError};
 
-use super::{ExternalFn, SyncCx, data_node, pair_node, take_data, value_node};
+use super::{ArgRef, ExternalFn, SyncCx, data_node, get_data, pair_node, value_node};
 use crate::data::Data;
-use crate::flat::arena::Arena;
+use crate::flat::arena::{Arena, Index};
 use crate::flat::lock::SpinLock;
 use crate::flat::reducer::Reducer;
-use crate::flat::runtime::{Linear, Node, Runtime, Shared, SharedHole, Slot, Value};
+use crate::flat::runtime::{
+    Global, Instance, Linear, Node, Runtime, Shared, SharedHole, Slot, Value,
+};
 use crate::linker::Linked;
 
 /// When and how the arguments of a test call arrive.
@@ -27,7 +29,7 @@ pub enum Delivery {
 /// Which arguments arrive after the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Late {
-    /// Only the very last leaf, so a synchronous external takes everything else apart
+    /// Only the very last leaf, so a synchronous external reads everything else
     /// before it gets stuck.
     LastLeaf,
     /// All arguments.
@@ -39,8 +41,7 @@ pub enum Late {
 pub enum Through {
     /// Through variables, so a synchronous external parks on them.
     Variable,
-    /// Through shared holes, so a synchronous external gives everything back and runs
-    /// as a future.
+    /// Through shared holes, so a synchronous external runs as a future.
     ShareHole,
 }
 
@@ -61,6 +62,8 @@ pub struct Call {
     pub sync: bool,
     /// Whether the call was parked.
     pub parked: bool,
+    /// How many of the variables the arguments went through still hold something afterwards.
+    pub left_behind: usize,
 }
 
 /// Calls `ext` with `args`, delivered as `delivery` says, and returns what it produced.
@@ -73,16 +76,22 @@ pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
     for arg in args {
         intern_labels(&mut arena, arg);
     }
+    // Arguments that are there sit in the slots of an instance, as they do in a running net.
+    let leaves = args.iter().map(count_leaves).sum::<usize>();
+    let variables = (0..leaves)
+        .map(|i| arena.alloc(Global::Variable(i)))
+        .collect();
     let arena = Arc::new(arena);
 
     let mut builder = Builder {
         arena: &arena,
         late_leaf: match delivery {
-            Delivery::Late(Late::LastLeaf, _) => {
-                args.iter().map(count_leaves).sum::<usize>().checked_sub(1)
-            }
+            Delivery::Late(Late::LastLeaf, _) => leaves.checked_sub(1),
             _ => None,
         },
+        instance: Instance::new(leaves),
+        variables,
+        late_slots: vec![],
         through: match delivery {
             Delivery::Late(_, through) => through,
             Delivery::Ready => Through::Variable,
@@ -101,6 +110,8 @@ pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
         })
         .collect();
     let late = builder.redexes;
+    let instance = builder.instance;
+    let late_slots = builder.late_slots;
 
     let result = Arc::new(Slot::new());
     let mut spine = Node::Linear(Linear::Variable(result.clone()));
@@ -120,9 +131,15 @@ pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
     futures::executor::block_on(reducer.run());
 
     let result = result.take().expect("the call didn't produce anything");
-    let result = take_data(&mut SyncCx::new(&mut reducer.runtime), result, usize::MAX)
+    let cx = SyncCx::new(&mut reducer.runtime);
+    let result = get_data(&cx, ArgRef::Node(&result), usize::MAX)
         .unwrap_or_else(|_| panic!("the call didn't produce data"));
+    let left_behind = instance
+        .slots()
+        .iter()
+        .chain(late_slots.iter().map(|slot| &**slot));
     Call {
+        left_behind: left_behind.filter(|slot| slot.take().is_some()).count(),
         result,
         sync: reducer.runtime.rewrites.ext_sync > 0,
         parked: reducer.runtime.rewrites.ext_park > 0,
@@ -132,6 +149,11 @@ pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
 struct Builder<'a> {
     arena: &'a Arena<Linked>,
     late_leaf: Option<usize>,
+    /// Holds the arguments that are there before the call, one leaf per slot.
+    instance: Instance,
+    variables: Vec<Index<Linked, Global<Linked>>>,
+    /// The variables that late arguments arrive through.
+    late_slots: Vec<Arc<Slot<Linked>>>,
     through: Through,
     leaves: usize,
     redexes: Vec<(Node<Linked>, Node<Linked>)>,
@@ -147,7 +169,8 @@ impl Builder<'_> {
                 if self.late_leaf == Some(leaf) {
                     self.delay(node)
                 } else {
-                    node
+                    self.instance.slots()[leaf].put(node);
+                    Node::Global(self.instance.clone(), self.variables[leaf])
                 }
             }
             Data::Either(label, payload) => value_node(Value::Either(
@@ -166,6 +189,7 @@ impl Builder<'_> {
         match self.through {
             Through::Variable => {
                 let slot = Arc::new(Slot::new());
+                self.late_slots.push(slot.clone());
                 self.redexes
                     .push((Node::Linear(Linear::Variable(slot.clone())), node));
                 Node::Linear(Linear::Variable(slot))

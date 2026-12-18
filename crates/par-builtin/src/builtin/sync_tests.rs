@@ -35,6 +35,10 @@ fn check(module: &'static str, name: &'static str, args: &[Data], expected: Data
             (sync, parked),
             "{module}.{name} with arguments delivered {delivery:?}: (sync, parked)"
         );
+        assert_eq!(
+            call.left_behind, 0,
+            "{module}.{name} with arguments delivered {delivery:?}: variables left filled"
+        );
     }
 }
 

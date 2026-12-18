@@ -36,7 +36,7 @@ use crate::primitive::Primitive;
 
 use super::arena::*;
 use super::lock::SpinLock;
-use crate::external::{SyncCx, SyncOutcome};
+use crate::external::{Missing, SyncCx, SyncOutcome};
 use crate::fan_behavior::FanBehavior;
 use crate::flat::stats::Rewrites;
 use crate::linker::Linked;
@@ -65,6 +65,12 @@ impl<Ext: Clone> Slot<Ext> {
     #[inline(always)]
     pub(crate) fn take(&self) -> Option<Node<Ext>> {
         self.0.lock().take()
+    }
+
+    /// Runs `f` on the node in the slot, if there is one, leaving it there.
+    #[inline(always)]
+    pub(crate) fn peek<R>(&self, f: impl FnOnce(Option<&Node<Ext>>) -> R) -> R {
+        f(self.0.lock().as_ref())
     }
 
     /// Puts `node` into the slot if it's empty. If it's already full, empties
@@ -1237,21 +1243,19 @@ impl Runtime {
         ext: ExternalFn,
         other: Node<Linked>,
     ) -> Option<(UserData, Node<Linked>)> {
-        let mut cx = SyncCx::new(self);
-        match (ext.call_sync)(&mut cx, other) {
+        match (ext.call_sync)(&mut SyncCx::new(self), other) {
             SyncOutcome::Done => {
                 self.rewrites.ext_sync += 1;
                 None
             }
-            SyncOutcome::Pending(call) => match cx.into_blocker() {
-                Some((variable, on)) => {
-                    self.rewrites.ext_park += 1;
-                    let parked = Parked { ext, call, on };
-                    self.put_variable(variable, Node::Linear(Linear::Parked(Box::new(parked))));
-                    None
-                }
-                None => Some((UserData::ExternalFn(ext), call)),
-            },
+            SyncOutcome::Pending(call, Missing::Variable(variable)) => {
+                self.rewrites.ext_park += 1;
+                let on = variable.clone_variable();
+                let parked = Parked { ext, call, on };
+                self.put_variable(variable, Node::Linear(Linear::Parked(Box::new(parked))));
+                None
+            }
+            SyncOutcome::Pending(call, Missing::Other) => Some((UserData::ExternalFn(ext), call)),
         }
     }
 
@@ -1780,6 +1784,15 @@ impl Runtime {
 }
 
 impl Node<Linked> {
+    /// Another reference to this variable, global or linear.
+    fn clone_variable(&self) -> Self {
+        match self {
+            Node::Global(instance, index) => Node::Global(instance.clone(), *index),
+            Node::Linear(Linear::Variable(slot)) => Node::Linear(Linear::Variable(slot.clone())),
+            _ => unreachable!("not a variable"),
+        }
+    }
+
     pub fn variant_name(&self) -> String {
         match self {
             Node::Empty => unreachable!(),

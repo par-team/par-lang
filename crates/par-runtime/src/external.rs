@@ -11,9 +11,14 @@
 //!
 //! A synchronous function only computes a result from its arguments, so the runtime can call it
 //! right away, inside its reduction loop, if all of its arguments are already there. If one
-//! isn't, the runtime runs the very same function as an ordinary external future, which waits
-//! for the arguments through a [`Handle`]. Both ways of calling it are derived from its argument
-//! and result types, through [`Input`] and [`Output`], so each builtin is written once.
+//! isn't, the runtime parks the call until the argument comes, or runs the very same function as
+//! an ordinary external future, which waits for the arguments through a [`Handle`]. Both ways of
+//! calling it are derived from its argument and result types, through [`Input`] and [`Output`],
+//! so each builtin is written once.
+//!
+//! A synchronous call reads its arguments where they are in the net, without changing anything,
+//! so a call that can't run yet leaves no trace. Once it has them all, it takes its continuation
+//! off the node it was called with, and links its result to it.
 
 use std::cmp::Ordering;
 use std::fmt::Debug;
@@ -26,7 +31,10 @@ use num_bigint::{BigInt, BigUint};
 
 use crate::data::Data;
 use crate::flat::arena::{Arena, Index};
-use crate::flat::runtime::{ExternalFnRet, Global, Linear, Linker, Node, Runtime, Value};
+use crate::flat::runtime::{
+    ExternalFnRet, Global, Instance, Linear, Linker, Node, Runtime, Shared, SharedHole, SyncShared,
+    Value,
+};
 use crate::linker::Linked;
 use crate::primitive::{Number, ParString, Primitive};
 use crate::readback::Handle;
@@ -55,61 +63,179 @@ impl Debug for ExternalFn {
 pub enum SyncOutcome {
     /// The call is done, and its result is linked to its continuation.
     Done,
-    /// The call can't be done right away, because some of its input isn't there yet,
-    /// or because the function isn't synchronous. Carries back the node it was called with,
-    /// possibly partly taken apart, but equivalent to the original.
-    Pending(Node<Linked>),
+    /// The call can't be done right away. Carries back the node it was called with, untouched,
+    /// and what's missing.
+    Pending(Node<Linked>, Missing),
 }
 
-/// What a synchronous call can do with the net: take apart values that are already there,
+/// Why a synchronous call can't run right away.
+pub enum Missing {
+    /// Part of an argument is in this variable, which isn't filled yet.
+    Variable(Node<Linked>),
+    /// Part of an argument isn't there for another reason, or isn't the expected kind of value,
+    /// or the function isn't synchronous. The call runs as a future instead.
+    Other,
+}
+
+/// What a synchronous call can do with the net: look at its arguments where they are,
 /// and link its result.
 pub struct SyncCx<'a> {
     runtime: &'a mut Runtime,
-    /// The empty variable that the last value taken waits for, if it does.
-    blocker: Option<Node<Linked>>,
+}
+
+/// A part of an argument, looked at where it is in the net.
+#[derive(Clone, Copy)]
+pub enum ArgRef<'a> {
+    Node(&'a Node<Linked>),
+    Global(&'a Instance, Index<Linked, Global<Linked>>),
+    Shared(&'a Shared<Linked>),
+}
+
+/// A value, looked at where it is in the net.
+pub enum ValueRef<'a> {
+    Break,
+    /// The pair `(first) rest`.
+    Pair {
+        first: ArgRef<'a>,
+        rest: ArgRef<'a>,
+    },
+    Either(Index<Linked, str>, ArgRef<'a>),
+    Primitive(&'a Primitive),
+    /// A function, which no input takes.
+    Function,
+}
+
+/// Looks at `value`, whose children are looked at with `arg`.
+fn value_ref<'a, P>(
+    value: &'a Value<P, Linked>,
+    arg: impl Fn(&'a P) -> ArgRef<'a>,
+) -> ValueRef<'a> {
+    match value {
+        Value::Break => ValueRef::Break,
+        Value::Pair(rest, first) => ValueRef::Pair {
+            first: arg(first),
+            rest: arg(rest),
+        },
+        Value::Either(label, payload) => ValueRef::Either(*label, arg(payload)),
+        Value::Primitive(primitive) => ValueRef::Primitive(primitive),
+        Value::ExternalFn(_) | Value::ExternalArc(_) => ValueRef::Function,
+    }
 }
 
 impl<'a> SyncCx<'a> {
     pub(crate) fn new(runtime: &'a mut Runtime) -> Self {
-        Self {
-            runtime,
-            blocker: None,
+        Self { runtime }
+    }
+
+    /// Looks at the value in `arg`, following filled variables, and gives it to `f`.
+    /// Changes nothing.
+    pub fn peek<R>(
+        &self,
+        arg: ArgRef<'_>,
+        f: impl FnOnce(ValueRef<'_>) -> Result<R, Missing>,
+    ) -> Result<R, Missing> {
+        match arg {
+            ArgRef::Node(node) => match node {
+                Node::Global(instance, index) => self.peek(ArgRef::Global(instance, *index), f),
+                Node::Linear(Linear::Value(value)) => f(value_ref(value, ArgRef::Node)),
+                Node::Linear(Linear::Variable(slot)) => slot.peek(|filled| match filled {
+                    Some(node) => self.peek(ArgRef::Node(node), f),
+                    None => Err(Missing::Variable(Node::Linear(Linear::Variable(
+                        slot.clone(),
+                    )))),
+                }),
+                Node::Shared(shared) => self.peek(ArgRef::Shared(shared), f),
+                _ => Err(Missing::Other),
+            },
+            ArgRef::Global(instance, index) => match self.arena().get(index) {
+                Global::Value(value) => {
+                    f(value_ref(value, |&child| ArgRef::Global(instance, child)))
+                }
+                Global::Variable(i) => instance.slots()[*i].peek(|filled| match filled {
+                    Some(node) => self.peek(ArgRef::Node(node), f),
+                    None => Err(Missing::Variable(Node::Global(instance.clone(), index))),
+                }),
+                _ => Err(Missing::Other),
+            },
+            ArgRef::Shared(Shared::Sync(shared)) => match &**shared {
+                SyncShared::Value(value) => f(value_ref(value, ArgRef::Shared)),
+                SyncShared::Package(..) => Err(Missing::Other),
+            },
+            ArgRef::Shared(Shared::Async(hole)) => match &*hole.lock() {
+                SharedHole::Filled(SyncShared::Value(value)) => f(value_ref(value, ArgRef::Shared)),
+                _ => Err(Missing::Other),
+            },
         }
     }
 
-    /// If the call is pending because it waits for a variable to be filled, returns two
-    /// references to that variable.
-    pub(crate) fn into_blocker(self) -> Option<(Node<Linked>, Node<Linked>)> {
-        let variable = self.blocker?;
-        let other = match &variable {
-            Node::Global(instance, index) => Node::Global(instance.clone(), *index),
-            Node::Linear(Linear::Variable(slot)) => Node::Linear(Linear::Variable(slot.clone())),
-            _ => unreachable!("not a variable"),
-        };
-        Some((variable, other))
-    }
-
-    /// Takes apart the value in `node`, following variables that are filled, or gives back
-    /// the node, if there's no value there yet.
-    fn value(&mut self, node: Node<Linked>) -> Result<Value<Node<Linked>, Linked>, Node<Linked>> {
-        let node = self.runtime.deref(node);
-        self.runtime
-            .destruct(node)
-            .inspect_err(|node| self.blocker = self.variable(node))
-    }
-
-    /// Another reference to `node`, if it's a variable.
-    fn variable(&self, node: &Node<Linked>) -> Option<Node<Linked>> {
-        match node {
-            Node::Global(instance, index)
-                if matches!(self.arena().get(*index), Global::Variable(_)) =>
-            {
-                Some(Node::Global(instance.clone(), *index))
-            }
-            Node::Linear(Linear::Variable(slot)) => {
-                Some(Node::Linear(Linear::Variable(slot.clone())))
-            }
+    /// Takes the rest of the pair in `node`, which [`SyncCx::peek`] found there, and discards
+    /// the first element, which has been read.
+    fn rest(&mut self, node: Node<Linked>) -> Node<Linked> {
+        let rest = match self.runtime.deref(node) {
+            Node::Global(instance, index) => match self.arena().get(index) {
+                Global::Value(Value::Pair(rest, first)) => {
+                    self.discard_global(&instance, *first);
+                    return Node::Global(instance, *rest);
+                }
+                _ => None,
+            },
+            Node::Linear(Linear::Value(value)) => match *value {
+                Value::Pair(rest, first) => {
+                    self.discard(first);
+                    return rest;
+                }
+                _ => None,
+            },
+            Node::Shared(Shared::Sync(shared)) => match &*shared {
+                SyncShared::Value(Value::Pair(rest, _)) => Some(rest.clone()),
+                _ => None,
+            },
+            Node::Shared(Shared::Async(hole)) => match &*hole.lock() {
+                SharedHole::Filled(SyncShared::Value(Value::Pair(rest, _))) => Some(rest.clone()),
+                _ => None,
+            },
             _ => None,
+        };
+        Node::Shared(rest.expect("checked to be a pair"))
+    }
+
+    /// Drops a value that has been read, emptying the variables it goes through. Otherwise,
+    /// what they hold would stay in their slots, keeping their instances alive, possibly forever
+    /// if it points back into the same instance.
+    fn discard(&self, node: Node<Linked>) {
+        match node {
+            Node::Global(instance, index) => self.discard_global(&instance, index),
+            Node::Linear(Linear::Variable(slot)) => {
+                if let Some(node) = slot.take() {
+                    self.discard(node);
+                }
+            }
+            Node::Linear(Linear::Value(value)) => match *value {
+                Value::Pair(rest, first) => {
+                    self.discard(first);
+                    self.discard(rest);
+                }
+                Value::Either(_, payload) => self.discard(payload),
+                _ => {}
+            },
+            // Shared values don't go through variables.
+            _ => {}
+        }
+    }
+
+    fn discard_global(&self, instance: &Instance, index: Index<Linked, Global<Linked>>) {
+        match self.arena().get(index) {
+            Global::Variable(i) => {
+                if let Some(node) = instance.slots()[*i].take() {
+                    self.discard(node);
+                }
+            }
+            Global::Value(Value::Pair(rest, first)) => {
+                self.discard_global(instance, *first);
+                self.discard_global(instance, *rest);
+            }
+            Global::Value(Value::Either(_, payload)) => self.discard_global(instance, *payload),
+            _ => {}
         }
     }
 
@@ -124,13 +250,9 @@ impl<'a> SyncCx<'a> {
 }
 
 /// A type that a synchronous external can take as an argument.
-///
-/// Every input is also an [`Output`], which is how a taken argument is given back
-/// when a later one isn't there yet.
-pub trait Input: Output + Sized {
-    /// Takes the whole argument out of `node` if all of it is there, or else gives back
-    /// a node equivalent to `node`.
-    fn take(cx: &mut SyncCx, node: Node<Linked>) -> Result<Self, Node<Linked>>;
+pub trait Input: Send + Sized + 'static {
+    /// Reads the whole argument in `arg`, if it's all there, without changing anything.
+    fn get(cx: &SyncCx, arg: ArgRef<'_>) -> Result<Self, Missing>;
 
     /// Waits for the whole argument through a handle.
     fn read(handle: Handle) -> impl Future<Output = Self> + Send;
@@ -156,12 +278,12 @@ impl<T: PrimitiveType> Output for T {
 }
 
 impl<T: PrimitiveType> Input for T {
-    fn take(cx: &mut SyncCx, node: Node<Linked>) -> Result<Self, Node<Linked>> {
-        match cx.value(node)? {
-            Value::Primitive(primitive) => Ok(T::from_primitive(primitive)),
+    fn get(cx: &SyncCx, arg: ArgRef<'_>) -> Result<Self, Missing> {
+        cx.peek(arg, |value| match value {
+            ValueRef::Primitive(primitive) => Ok(T::from_primitive(primitive.clone())),
             // Not a primitive at all; leave it to the async path to report.
-            value => Err(value_node(value)),
-        }
+            _ => Err(Missing::Other),
+        })
     }
 
     async fn read(handle: Handle) -> Self {
@@ -290,11 +412,11 @@ impl Output for () {
 }
 
 impl Input for () {
-    fn take(cx: &mut SyncCx, node: Node<Linked>) -> Result<Self, Node<Linked>> {
-        match cx.value(node)? {
-            Value::Break => Ok(()),
-            value => Err(value_node(value)),
-        }
+    fn get(cx: &SyncCx, arg: ArgRef<'_>) -> Result<Self, Missing> {
+        cx.peek(arg, |value| match value {
+            ValueRef::Break => Ok(()),
+            _ => Err(Missing::Other),
+        })
     }
 
     async fn read(handle: Handle) -> Self {
@@ -311,12 +433,8 @@ impl<A: Output, B: Output> Output for (A, B) {
 }
 
 impl<A: Input, B: Input> Input for (A, B) {
-    fn take(cx: &mut SyncCx, node: Node<Linked>) -> Result<Self, Node<Linked>> {
-        let (a, rest) = take_arg::<A>(cx, node)?;
-        match B::take(cx, rest) {
-            Ok(b) => Ok((a, b)),
-            Err(rest) => Err(give_back_arg(cx, a, rest)),
-        }
+    fn get(cx: &SyncCx, arg: ArgRef<'_>) -> Result<Self, Missing> {
+        get_arg(cx, arg, |rest| B::get(cx, rest))
     }
 
     async fn read(mut handle: Handle) -> Self {
@@ -337,8 +455,8 @@ impl Output for Data {
 }
 
 impl Input for Data {
-    fn take(cx: &mut SyncCx, node: Node<Linked>) -> Result<Self, Node<Linked>> {
-        take_data(cx, node, MAX_SYNC_DATA_DEPTH)
+    fn get(cx: &SyncCx, arg: ArgRef<'_>) -> Result<Self, Missing> {
+        get_data(cx, arg, MAX_SYNC_DATA_DEPTH)
     }
 
     async fn read(handle: Handle) -> Self {
@@ -346,33 +464,30 @@ impl Input for Data {
     }
 }
 
-fn take_data(cx: &mut SyncCx, node: Node<Linked>, depth: usize) -> Result<Data, Node<Linked>> {
+fn get_data(cx: &SyncCx, arg: ArgRef<'_>, depth: usize) -> Result<Data, Missing> {
     if depth == 0 {
-        return Err(node);
+        return Err(Missing::Other);
     }
-    match cx.value(node)? {
-        Value::Break => Ok(Data::Unit),
-        Value::Primitive(primitive) => Ok(Data::Primitive(primitive)),
-        Value::Either(label, payload) => match take_data(cx, payload, depth - 1) {
-            Ok(payload) => Ok(Data::Either(
+    cx.peek(arg, |value| match value {
+        ValueRef::Break => Ok(Data::Unit),
+        ValueRef::Primitive(primitive) => Ok(Data::Primitive(primitive.clone())),
+        ValueRef::Either(label, payload) => {
+            let payload = get_data(cx, payload, depth - 1)?;
+            Ok(Data::Either(
                 cx.arena().get_arcstr(label).clone(),
                 Box::new(payload),
-            )),
-            Err(payload) => Err(value_node(Value::Either(label, payload))),
-        },
-        Value::Pair(rest, first) => {
-            let first = match take_data(cx, first, depth - 1) {
-                Ok(first) => first,
-                Err(first) => return Err(value_node(Value::Pair(rest, first))),
-            };
-            match take_data(cx, rest, depth - 1) {
-                Ok(rest) => Ok(Data::Pair(Box::new(first), Box::new(rest))),
-                Err(rest) => Err(pair_node(data_node(cx.arena(), &first), rest)),
-            }
+            ))
+        }
+        ValueRef::Pair { first, rest } => {
+            let first = get_data(cx, first, depth - 1)?;
+            Ok(Data::Pair(
+                Box::new(first),
+                Box::new(get_data(cx, rest, depth - 1)?),
+            ))
         }
         // Not data at all; leave it to the async path to report.
-        value => Err(value_node(value)),
-    }
+        ValueRef::Function => Err(Missing::Other),
+    })
 }
 
 pub(crate) fn data_node(arena: &Arena<Linked>, data: &Data) -> Node<Linked> {
@@ -445,26 +560,22 @@ pub(crate) fn signal_index(arena: &Arena<Linked>, label: &ArcStr) -> Index<Linke
     })
 }
 
-/// Takes the first element off the pair in `node`, which is how a function receives its next
-/// argument, and returns it with the rest. Gives back an equivalent node if the pair or its first
-/// element isn't all there.
-fn take_arg<A: Input>(
-    cx: &mut SyncCx,
-    node: Node<Linked>,
-) -> Result<(A, Node<Linked>), Node<Linked>> {
-    let (rest, first) = match cx.value(node)? {
-        Value::Pair(rest, first) => (rest, first),
-        value => return Err(value_node(value)),
-    };
-    match A::take(cx, first) {
-        Ok(a) => Ok((a, rest)),
-        Err(first) => Err(pair_node(first, rest)),
-    }
+/// Reads the argument `A` in front of the pair in `arg`, which is how a function receives its
+/// next argument, and then reads on with `rest`.
+fn get_arg<A: Input, R>(
+    cx: &SyncCx,
+    arg: ArgRef<'_>,
+    rest: impl FnOnce(ArgRef<'_>) -> Result<R, Missing>,
+) -> Result<(A, R), Missing> {
+    cx.peek(arg, |value| match value {
+        ValueRef::Pair { first, rest: tail } => Ok((A::get(cx, first)?, rest(tail)?)),
+        _ => Err(Missing::Other),
+    })
 }
 
-/// Undoes [`take_arg`]: puts a taken argument back in front of the rest.
-fn give_back_arg(cx: &SyncCx, a: impl Input, rest: Node<Linked>) -> Node<Linked> {
-    pair_node(a.into_node(cx.arena()), rest)
+/// The end of a call's arguments: anything goes as its continuation.
+fn end(_: ArgRef<'_>) -> Result<(), Missing> {
+    Ok(())
 }
 
 /// A Rust function that can implement an external.
@@ -492,7 +603,7 @@ where
     }
 
     fn call_sync(self, _cx: &mut SyncCx, node: Node<Linked>) -> SyncOutcome {
-        SyncOutcome::Pending(node)
+        SyncOutcome::Pending(node, Missing::Other)
     }
 }
 
@@ -510,10 +621,11 @@ where
     }
 
     fn call_sync(self, cx: &mut SyncCx, node: Node<Linked>) -> SyncOutcome {
-        let (a, ret) = match take_arg::<A>(cx, node) {
-            Ok(taken) => taken,
-            Err(node) => return SyncOutcome::Pending(node),
+        let (a, ()) = match get_arg::<A, _>(cx, ArgRef::Node(&node), end) {
+            Ok(args) => args,
+            Err(missing) => return SyncOutcome::Pending(node, missing),
         };
+        let ret = cx.rest(node);
         cx.provide(ret, self(a));
         SyncOutcome::Done
     }
@@ -535,14 +647,15 @@ where
     }
 
     fn call_sync(self, cx: &mut SyncCx, node: Node<Linked>) -> SyncOutcome {
-        let (a, node) = match take_arg::<A>(cx, node) {
-            Ok(taken) => taken,
-            Err(node) => return SyncOutcome::Pending(node),
+        let args = get_arg::<A, _>(cx, ArgRef::Node(&node), |rest| {
+            get_arg::<B, _>(cx, rest, end)
+        });
+        let (a, (b, ())) = match args {
+            Ok(args) => args,
+            Err(missing) => return SyncOutcome::Pending(node, missing),
         };
-        let (b, ret) = match take_arg::<B>(cx, node) {
-            Ok(taken) => taken,
-            Err(node) => return SyncOutcome::Pending(give_back_arg(cx, a, node)),
-        };
+        let node = cx.rest(node);
+        let ret = cx.rest(node);
         cx.provide(ret, self(a, b));
         SyncOutcome::Done
     }
@@ -566,21 +679,16 @@ where
     }
 
     fn call_sync(self, cx: &mut SyncCx, node: Node<Linked>) -> SyncOutcome {
-        let (a, node) = match take_arg::<A>(cx, node) {
-            Ok(taken) => taken,
-            Err(node) => return SyncOutcome::Pending(node),
+        let args = get_arg::<A, _>(cx, ArgRef::Node(&node), |rest| {
+            get_arg::<B, _>(cx, rest, |rest| get_arg::<C, _>(cx, rest, end))
+        });
+        let (a, (b, (c, ()))) = match args {
+            Ok(args) => args,
+            Err(missing) => return SyncOutcome::Pending(node, missing),
         };
-        let (b, node) = match take_arg::<B>(cx, node) {
-            Ok(taken) => taken,
-            Err(node) => return SyncOutcome::Pending(give_back_arg(cx, a, node)),
-        };
-        let (c, ret) = match take_arg::<C>(cx, node) {
-            Ok(taken) => taken,
-            Err(node) => {
-                let node = give_back_arg(cx, b, node);
-                return SyncOutcome::Pending(give_back_arg(cx, a, node));
-            }
-        };
+        let node = cx.rest(node);
+        let node = cx.rest(node);
+        let ret = cx.rest(node);
         cx.provide(ret, self(a, b, c));
         SyncOutcome::Done
     }
