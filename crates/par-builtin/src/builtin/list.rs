@@ -94,8 +94,7 @@ fn provide_data_list(mut handle: Handle, items: Vec<Data>) {
         handle.signal(literal!("item"));
         handle.send_data(&item);
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 fn provide_handle_list(mut handle: Handle, items: impl IntoIterator<Item = Handle>) {
@@ -103,6 +102,5 @@ fn provide_handle_list(mut handle: Handle, items: impl IntoIterator<Item = Handl
         handle.signal(literal!("item"));
         handle.send().link(item);
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }

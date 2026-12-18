@@ -155,8 +155,7 @@ async fn float_from_string(mut handle: Handle) {
             handle.provide_float(value);
         }
         None => {
-            handle.signal(literal!("none"));
-            handle.break_();
+            handle.signal_break(literal!("none"));
         }
     }
 }

@@ -104,6 +104,10 @@ impl<Ext: Clone> Arena<Ext> {
     pub fn empty_string(&self) -> Index<Ext, str> {
         Index(0)
     }
+    /// The empty fanout at node 0, which erases whatever it meets.
+    pub fn erase_node(&self) -> Index<Ext, Global<Ext>> {
+        Index(0)
+    }
     pub fn close_node(&self) -> Index<Ext, Global<Ext>> {
         Index(1)
     }

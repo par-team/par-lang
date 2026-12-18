@@ -20,9 +20,8 @@ async fn data_compare(mut handle: Handle) {
     let left = pair.receive_data().await;
     let right = pair.data().await;
     match left.cmp(&right) {
-        std::cmp::Ordering::Less => handle.signal(literal!("less")),
-        std::cmp::Ordering::Equal => handle.signal(literal!("equal")),
-        std::cmp::Ordering::Greater => handle.signal(literal!("greater")),
+        std::cmp::Ordering::Less => handle.signal_break(literal!("less")),
+        std::cmp::Ordering::Equal => handle.signal_break(literal!("equal")),
+        std::cmp::Ordering::Greater => handle.signal_break(literal!("greater")),
     }
-    handle.break_();
 }

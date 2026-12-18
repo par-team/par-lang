@@ -73,8 +73,7 @@ fn provide_boxmap(handle: Handle, map: OrdMap<Data, Arc<Stored>>) {
                         handle.signal(literal!("item"));
                         handle.send_data(key);
                     }
-                    handle.signal(literal!("end"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("end"));
                 }
                 "list" => {
                     for (key, value) in map.iter() {
@@ -83,8 +82,7 @@ fn provide_boxmap(handle: Handle, map: OrdMap<Data, Arc<Stored>>) {
                         pair.send_data(key);
                         pair.link(value.duplicate().await);
                     }
-                    handle.signal(literal!("end"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("end"));
                 }
                 "get" => {
                     let key = handle.receive_data().await;
@@ -94,8 +92,7 @@ fn provide_boxmap(handle: Handle, map: OrdMap<Data, Arc<Stored>>) {
                             return handle.link(value.duplicate().await);
                         }
                         None => {
-                            handle.signal(literal!("none"));
-                            return handle.break_();
+                            return handle.signal_break(literal!("none"));
                         }
                     }
                 }

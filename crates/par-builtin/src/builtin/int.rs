@@ -86,8 +86,7 @@ async fn int_range(mut handle: Handle) {
         handle.send().provide_int(i.clone());
         i += 1;
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 async fn int_from_string(mut handle: Handle) {
@@ -98,8 +97,7 @@ async fn int_from_string(mut handle: Handle) {
             handle.provide_int(num);
         }
         Err(_) => {
-            handle.signal(literal!("none"));
-            handle.break_();
+            handle.signal_break(literal!("none"));
         }
     };
 }

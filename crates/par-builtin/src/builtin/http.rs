@@ -152,8 +152,7 @@ async fn provide_body_reader(mut handle: Handle, response: reqwest::Response) {
     loop {
         match handle.case().await.as_str() {
             "close" | "#close" => {
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             "read" => match next_non_empty_chunk(&mut stream).await {
                 Some(Ok(bytes)) => {
@@ -168,8 +167,7 @@ async fn provide_body_reader(mut handle: Handle, response: reqwest::Response) {
                 }
                 None => {
                     handle.signal(literal!("ok"));
-                    handle.signal(literal!("end"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("end"));
                 }
             },
             _ => unreachable!(),
@@ -201,8 +199,7 @@ fn provide_headers_list(mut handle: Handle, headers: &reqwest::header::HeaderMap
             handle.provide_bytes(value);
         });
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 async fn consume_http_reader(
@@ -561,8 +558,7 @@ async fn provide_listener_value(mut handle: Handle, mut state: ListenerState) {
             handle.signal(literal!("shutdown"));
             match result {
                 Ok(()) => {
-                    handle.signal(literal!("ok"));
-                    handle.break_();
+                    handle.signal_break(literal!("ok"));
                 }
                 Err(err) => {
                     handle.signal(literal!("err"));
@@ -593,16 +589,14 @@ fn provide_header_list_value(mut handle: Handle, headers: Vec<(String, Bytes)>) 
         pair.send().provide_string(ParString::from(name));
         pair.provide_bytes(value);
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 async fn provide_request_body_reader(mut handle: Handle, mut body: Incoming) {
     loop {
         match handle.case().await.as_str() {
             "close" | "#close" => {
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             "read" => match body.frame().await {
                 Some(Ok(frame)) => {
@@ -628,8 +622,7 @@ async fn provide_request_body_reader(mut handle: Handle, mut body: Incoming) {
                 }
                 None => {
                     handle.signal(literal!("ok"));
-                    handle.signal(literal!("end"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("end"));
                 }
             },
             _ => unreachable!(),
@@ -642,8 +635,7 @@ async fn provide_respond_value(mut handle: Handle, respond: IncomingRespond) {
         "http" => match build_response(handle.receive()).await {
             Ok(response) => {
                 let _ = respond.response.send(Ok(response));
-                handle.signal(literal!("ok"));
-                handle.break_();
+                handle.signal_break(literal!("ok"));
             }
             Err(err) => {
                 let _ = respond.response.send(Err(BodyError(err.clone())));

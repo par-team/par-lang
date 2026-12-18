@@ -156,8 +156,7 @@ async fn readback_bool(mut handle: Handle) -> bool {
 fn provide_json_value(mut handle: Handle, value: JsonValue) {
     match value {
         JsonValue::Null => {
-            handle.signal(literal!("null"));
-            handle.break_();
+            handle.signal_break(literal!("null"));
         }
         JsonValue::Bool(value) => {
             handle.signal(literal!("bool"));
@@ -177,8 +176,7 @@ fn provide_json_value(mut handle: Handle, value: JsonValue) {
                 handle.signal(literal!("item"));
                 provide_json_value(handle.send(), value);
             }
-            handle.signal(literal!("end"));
-            handle.break_();
+            handle.signal_break(literal!("end"));
         }
         JsonValue::Object(entries) => {
             handle.signal(literal!("object"));
@@ -199,8 +197,7 @@ fn provide_object(handle: Handle, entries: BTreeMap<String, JsonValue>) {
                         handle.signal(literal!("item"));
                         handle.send().provide_string(ParString::from(key.clone()));
                     }
-                    handle.signal(literal!("end"));
-                    handle.break_();
+                    handle.signal_break(literal!("end"));
                 }
                 "list" => {
                     for (key, value) in entries.iter() {
@@ -209,8 +206,7 @@ fn provide_object(handle: Handle, entries: BTreeMap<String, JsonValue>) {
                         pair.send().provide_string(ParString::from(key.clone()));
                         provide_json_value(pair, value.clone());
                     }
-                    handle.signal(literal!("end"));
-                    handle.break_();
+                    handle.signal_break(literal!("end"));
                 }
                 "get" => {
                     let key = handle.receive().string().await;
@@ -220,8 +216,7 @@ fn provide_object(handle: Handle, entries: BTreeMap<String, JsonValue>) {
                             provide_json_value(handle, value.clone());
                         }
                         None => {
-                            handle.signal(literal!("none"));
-                            handle.break_();
+                            handle.signal_break(literal!("none"));
                         }
                     }
                 }

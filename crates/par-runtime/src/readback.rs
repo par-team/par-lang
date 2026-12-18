@@ -40,6 +40,10 @@ impl Handle {
         self.handle.signal(s)
     }
 
+    pub fn signal_break(self, s: ArcStr) {
+        self.handle.signal_break(s)
+    }
+
     pub fn send(&mut self) -> Handle {
         Handle::from(self.handle.send())
     }

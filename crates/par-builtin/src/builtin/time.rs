@@ -212,8 +212,7 @@ fn provide_zoned(handle: Handle, zoned: Zoned) {
                     return;
                 }
                 "weekday" => {
-                    handle.signal(weekday_label(zoned.weekday()));
-                    handle.break_();
+                    handle.signal_break(weekday_label(zoned.weekday()));
                     return;
                 }
                 "zone" => {
@@ -313,9 +312,8 @@ async fn zoned_from_civil(mut handle: Handle, zone: Handle, datetime: DateTime) 
     }
 }
 
-fn provide_none(mut handle: Handle) {
-    handle.signal(literal!("none"));
-    handle.break_();
+fn provide_none(handle: Handle) {
+    handle.signal_break(literal!("none"));
 }
 
 async fn time_now(mut handle: Handle) {
@@ -418,6 +416,5 @@ async fn time_sleep(mut handle: Handle) {
     if duration.is_positive() {
         tokio::time::sleep(duration.unsigned_abs()).await;
     }
-    handle.signal(literal!("elapsed"));
-    handle.break_();
+    handle.signal_break(literal!("elapsed"));
 }

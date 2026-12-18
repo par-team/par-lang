@@ -111,6 +111,12 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// A shared instance with no slots, for global nodes that don't use any.
+    pub(crate) fn empty() -> Self {
+        static EMPTY: OnceLock<Instance> = OnceLock::new();
+        EMPTY.get_or_init(|| Instance::new(0)).clone()
+    }
+
     pub(crate) fn new(num_vars: usize) -> Self {
         Instance {
             vars: Arc::new(InstanceInner((0..num_vars).map(|_| Slot::new()).collect())),
@@ -749,6 +755,94 @@ impl Runtime {
         }
     }
 
+    /// Erases a duplicable node: what sharing it into an empty fanout would do,
+    /// without allocating the shared value. Loops on the last leaf, so long
+    /// lists don't grow the stack.
+    fn erase(&mut self, mut node: Node<Linked>) {
+        loop {
+            match node {
+                Node::Empty => unreachable!(),
+                Node::Shared(_) => return,
+                Node::Global(instance, global_index) => match self.arena.get(global_index) {
+                    Global::Value(
+                        Value::Break
+                        | Value::Primitive(_)
+                        | Value::ExternalFn(_)
+                        | Value::ExternalArc(_),
+                    ) => return,
+                    Global::Value(Value::Either(_, payload)) => {
+                        node = Node::Global(instance, *payload);
+                    }
+                    Global::Value(Value::Pair(a, b)) => {
+                        let (a, b) = (*a, *b);
+                        self.erase(Node::Global(instance.clone(), a));
+                        node = Node::Global(instance, b);
+                    }
+                    Global::Package(package, captures, FanBehavior::Expand) => {
+                        let (package, captures) = (*package, *captures);
+                        node =
+                            self.instantiate_package(package, Captures::Global(instance, captures));
+                    }
+                    Global::Package(_, captures, FanBehavior::Propagate) => {
+                        let Index((start, len)) = *captures;
+                        if len == 0 {
+                            return;
+                        }
+                        for i in start..start + len - 1 {
+                            self.erase(Node::Global(instance.clone(), Index(i)));
+                        }
+                        node = Node::Global(instance, Index(start + len - 1));
+                    }
+                    Global::Variable(id) => match self.erase_variable(&instance.vars.0[*id]) {
+                        Some(next) => node = next,
+                        None => return,
+                    },
+                    Global::Destruct(..) | Global::Fanout(..) | Global::Close { .. } => {
+                        panic!("Cannot erase non-duplicable global node")
+                    }
+                },
+                Node::Linear(Linear::Value(value)) => match *value {
+                    Value::Break
+                    | Value::Primitive(_)
+                    | Value::ExternalFn(_)
+                    | Value::ExternalArc(_) => {
+                        return;
+                    }
+                    Value::Either(_, payload) => node = payload,
+                    Value::Pair(a, b) => {
+                        self.erase(a);
+                        node = b;
+                    }
+                },
+                Node::Linear(Linear::Variable(slot)) => match self.erase_variable(&slot) {
+                    Some(next) => node = next,
+                    None => return,
+                },
+                Node::Linear(
+                    Linear::Request(..)
+                    | Linear::Continue
+                    | Linear::Par(..)
+                    | Linear::ShareHole(..),
+                ) => {
+                    panic!("Cannot erase non-duplicable linear node")
+                }
+            }
+        }
+    }
+
+    /// Takes a variable's node to erase it, or, if the node hasn't arrived
+    /// yet, leaves an empty fanout in the slot to erase it on arrival.
+    fn erase_variable(&mut self, slot: &Slot<Linked>) -> Option<Node<Linked>> {
+        if let Some(node) = slot.take() {
+            return Some(node);
+        }
+        let erase = Node::Global(Instance::empty(), self.arena.erase_node());
+        if let Some((other, erase)) = slot.put(erase) {
+            self.link(other, erase);
+        }
+        None
+    }
+
     // Interact-related methods
     /// Returns the redex of the last destination instead of pushing it.
     fn interact_fanout(
@@ -758,11 +852,15 @@ impl Runtime {
         other: Node<Linked>,
     ) -> Option<Redex> {
         self.rewrites.fanout += 1;
-        let other = self.share(other).unwrap();
         let Index((start, len)) = destinations;
         if len == 0 {
+            self.erase(other);
             return None;
         }
+        if len == 1 {
+            return Some((Node::Global(instance, Index(start)), other));
+        }
+        let other = self.share(other).unwrap();
         let init: Index<Linked, [Global<Linked>]> = Index((start, len - 1));
         for dest in init {
             self.redexes.push((
@@ -1051,6 +1149,10 @@ impl Runtime {
         Ok(None)
     }
 
+    fn is_erase(&self, node: &Node<Linked>) -> bool {
+        matches!(node, Node::Global(_, index) if matches!(self.arena.get(*index), Global::Fanout(Index((_, 0)))))
+    }
+
     /// Returns the redex of the payload with the branch instead of pushing it.
     fn interact_either_choice(
         &mut self,
@@ -1066,6 +1168,10 @@ impl Runtime {
         } else {
             let branch = self.lookup_case_branch(options, self.arena.empty_string());
             let root = self.instantiate_linked_package_body(instance, branch.unwrap());
+            if self.is_erase(&root) {
+                // The `else` branch discards the value, so only the payload needs erasing.
+                return (payload, root);
+            }
             // TODO: Optimize this; we're reconstructing the `Either` branch.
             // This could make us lose sharing.
             (
@@ -1223,6 +1329,12 @@ impl Runtime {
             }
             sym!(
                 NodeRef::Global(_, _, Global::Close { .. }),
+                NodeRef::Shared(_)
+            ) => {
+                self.rewrites.fanout += 1;
+            }
+            sym!(
+                NodeRef::Global(_, _, Global::Fanout(Index((_, 0)))),
                 NodeRef::Shared(_)
             ) => {
                 self.rewrites.fanout += 1;

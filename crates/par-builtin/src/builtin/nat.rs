@@ -76,8 +76,7 @@ async fn nat_repeat(mut handle: Handle) {
         handle.signal(literal!("step"));
         n.dec();
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 async fn nat_repeat_lazy(mut handle: Handle) {
@@ -98,8 +97,7 @@ fn nat_repeat_lazy_inner(mut handle: Handle, n: BigUint) {
             }
         });
     } else {
-        handle.signal(literal!("end"));
-        handle.break_();
+        handle.signal_break(literal!("end"));
     }
 }
 
@@ -113,8 +111,7 @@ async fn nat_range(mut handle: Handle) {
         handle.send().provide_nat(i.clone());
         i += 1u32;
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 async fn nat_from_string(mut handle: Handle) {
@@ -125,8 +122,7 @@ async fn nat_from_string(mut handle: Handle) {
             handle.provide_nat(num);
         }
         Err(_) => {
-            handle.signal(literal!("none"));
-            handle.break_();
+            handle.signal_break(literal!("none"));
         }
     };
 }

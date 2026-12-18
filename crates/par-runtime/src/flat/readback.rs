@@ -207,26 +207,21 @@ impl Handle {
 
     pub fn signal(&mut self, chosen: ArcStr) {
         let (payload, payload_h) = linked_pair();
-        let chosen = self
-            .linker
-            .arena_ref()
-            .interned(&chosen)
-            .unwrap_or_else(|| {
-                // This happens when we send a signal that the program doesn't have
-                // and that also isn't present in the types
-                // It might still be handled by an "else" branch then
-                eprintln!(
-                    "Attempted to signal a non-interned string: `{}`
-                This is most likely type error with built in definitions.
-                Sending an empty signal instead, which will always trigger an `else` branch.
-                ",
-                    chosen
-                );
-                self.linker.arena_ref().empty_string()
-            });
+        let chosen = self.intern_signal(&chosen);
         let either = Node::Linear(Linear::Value(Box::new(Value::Either(chosen, payload))));
         let choice = core::mem::replace(&mut self.node, payload_h);
         self.linker.link(choice, either);
+    }
+
+    /// Signals `chosen` and ends the session, without an intermediate variable
+    /// for the payload. Same as `signal` followed by `break_`.
+    pub fn signal_break(mut self, chosen: ArcStr) {
+        let chosen = self.intern_signal(&chosen);
+        let either = Node::Linear(Linear::Value(Box::new(Value::Either(
+            chosen,
+            Node::Linear(Linear::Value(Box::new(Value::Break))),
+        ))));
+        self.linker.link(self.node, either);
     }
 
     pub async fn case(&mut self) -> ArcStr {
@@ -281,7 +276,7 @@ impl Handle {
     /// Disposes of a value satisfying the `drop` constraint, running its cleanup branches,
     /// just like the compiler's automatic cleanup does.
     pub fn close(mut self) {
-        let close = Node::Global(Instance::new(0), self.linker.arena_ref().close_node());
+        let close = Node::Global(Instance::empty(), self.linker.arena_ref().close_node());
         self.linker.link(self.node, close)
     }
 
@@ -330,9 +325,9 @@ impl Handle {
             .interned(&chosen)
             .unwrap_or_else(|| {
                 eprintln!(
-                    "Attempted to provide non-interned signal data: `{}`
+                    "Attempted to signal a non-interned string: `{}`
                 This is most likely a type error with built in definitions.
-                Providing an empty signal instead, which will always trigger an `else` branch.
+                Sending an empty signal instead, which will always trigger an `else` branch.
                 ",
                     chosen
                 );
