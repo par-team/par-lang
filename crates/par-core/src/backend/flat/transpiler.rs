@@ -445,14 +445,9 @@ impl ProgramTranspiler {
             Tree::Unbox(continuation) => Global::Destruct(GlobalCont::Unbox(
                 self.transpile_tree_and_alloc(*continuation),
             )),
-            Tree::Era => Global::Fanout(self.dest.alloc_clone(&[])),
-            Tree::Close => {
-                let signal = self.dest.intern(&ArcStr::from(CLEANUP_BRANCH));
-                let empty: &[Global<Unlinked>] = &[];
-                let destinations = self.dest.alloc_clone(empty);
-                let erase = self.dest.alloc(Global::Fanout(destinations));
-                Global::Close { signal, erase }
-            }
+            Tree::Close => Global::Close {
+                signal: self.dest.intern(&ArcStr::from(CLEANUP_BRANCH)),
+            },
             Tree::Par(a, b) => {
                 let a: Index<Unlinked, Global<Unlinked>> = self.transpile_tree_and_alloc(*a);
                 let b: Index<Unlinked, Global<Unlinked>> = self.transpile_tree_and_alloc(*b);

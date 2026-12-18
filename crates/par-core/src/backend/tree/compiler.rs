@@ -98,7 +98,7 @@ pub(crate) struct TypedTree {
 impl Default for TypedTree {
     fn default() -> Self {
         Self {
-            tree: Tree::Era,
+            tree: Tree::Close,
             ty: Type::Break(Span::default()),
         }
     }
@@ -176,7 +176,7 @@ impl Context {
             if let Some(captures) = captures {
                 let Var::Name(name_) = &name;
                 if !captures.names.contains_key(name_) && Some(name_) != driver {
-                    net.link(tree.tree, Tree::Era);
+                    net.link(tree.tree, Tree::Close);
                     continue;
                 }
             }
@@ -366,7 +366,8 @@ impl Compiler {
                 let b = self.apply_safe_rules(*b);
                 match (a, b) {
                     // This is unconditionally valid on the initial net because no "sup" nodes (dups with opposite polarity) are created in an initial net.
-                    (Tree::Era, x) | (x, Tree::Era) => x,
+                    // A duplicated value is replicable, so closing one copy has no effects.
+                    (Tree::Close, x) | (x, Tree::Close) => x,
                     (a, b) => Tree::Dup(Box::new(a), Box::new(b)),
                 }
             }
@@ -374,9 +375,9 @@ impl Compiler {
                 let a = self.apply_safe_rules(*a);
                 let b = self.apply_safe_rules(*b);
                 match (a, b) {
-                    (Tree::Era, Tree::Era) => {
+                    (Tree::Close, Tree::Close) => {
                         // Eta reduction is always correct
-                        Tree::Era
+                        Tree::Close
                     }
                     (a, b) => {
                         // TODO optimize `!` and `?`
@@ -505,14 +506,7 @@ impl Compiler {
         let prev = self.context.vars.insert(var.into(), tree);
         match prev {
             Some(prev_tree) => {
-                let disposer = if prev_tree.ty.is_linear(&self.type_defs).unwrap_or(true)
-                    && prev_tree.ty.is_drop(&self.type_defs).unwrap_or(false)
-                {
-                    Tree::Close
-                } else {
-                    Tree::Era
-                };
-                self.net.link(prev_tree.tree, disposer);
+                self.net.link(prev_tree.tree, Tree::Close);
                 Ok(())
             }
             None => Ok(()),
@@ -896,7 +890,7 @@ impl Compiler {
                             }
                             this.compile_process(&else_)?;
                             Ok((
-                                Tree::Era.with_type(Type::Break(Span::None)),
+                                Tree::Close.with_type(Type::Break(Span::None)),
                                 context_out.with_type(Type::Continue(Span::None)),
                             ))
                         })?;
@@ -908,7 +902,7 @@ impl Compiler {
                         let context_out = this.context.unpack(&case_pack_data, &mut this.net);
                         this.end_context()?;
                         Ok((
-                            Tree::Era.with_type(Type::Break(Span::None)),
+                            Tree::Close.with_type(Type::Break(Span::None)),
                             context_out.with_type(Type::Continue(Span::None)),
                         ))
                     })?;
@@ -917,7 +911,7 @@ impl Compiler {
                 this.net.link(result0.tree, choice);
 
                 Ok((
-                    Tree::Era.with_type(Type::Break(Span::None)),
+                    Tree::Close.with_type(Type::Break(Span::None)),
                     context_out.with_type(Type::Continue(Span::None)),
                 ))
             })?;
@@ -1234,7 +1228,7 @@ impl Compiler {
     fn end_context(&mut self) -> Result<()> {
         // drop all replicables
         for (_, value) in core::mem::take(&mut self.context.vars).into_iter() {
-            self.net.link(value.tree, Tree::Era);
+            self.net.link(value.tree, Tree::Close);
         }
         self.context.loop_points = Default::default();
         Ok(())

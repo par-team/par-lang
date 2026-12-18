@@ -39,7 +39,7 @@ pub enum Tree<Ext> {
     Break,
     Continue,
     Unbox(Box<Tree<Ext>>),
-    Era,
+    /// Disposes of whatever it meets, running cleanup branches of choices.
     Close,
     Par(Box<Tree<Ext>>, Box<Tree<Ext>>),
     Times(Box<Tree<Ext>>, Box<Tree<Ext>>),
@@ -87,8 +87,7 @@ impl<Ext> Tree<Ext> {
                 a.map_vars(m);
                 b.map_vars(m);
             }
-            Self::Era
-            | Self::Close
+            Self::Close
             | Self::Break
             | Self::Continue
             | Self::Primitive(_)
@@ -105,7 +104,6 @@ impl<Ext> Tree<Ext> {
 impl<Ext> core::fmt::Debug for Tree<Ext> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Era => f.debug_tuple("Era").finish(),
             Self::Close => f.debug_tuple("Close").finish(),
             Self::Break => f.debug_tuple("Break").finish(),
             Self::Continue => f.debug_tuple("Continue").finish(),
@@ -145,7 +143,6 @@ impl<Ext> core::fmt::Debug for Tree<Ext> {
 impl<Ext: Clone> Clone for Tree<Ext> {
     fn clone(&self) -> Self {
         match self {
-            Self::Era => Self::Era,
             Self::Close => Self::Close,
             Self::Break => Self::Break,
             Self::Continue => Self::Continue,
@@ -285,7 +282,7 @@ impl<Ext> Variables<Ext> {
             Some(state) => match state {
                 VarState::Linked(tree) => {
                     self.free.push(id);
-                    let tree = std::mem::replace(tree, Tree::Era);
+                    let tree = std::mem::replace(tree, Tree::Break);
                     let _ = std::mem::replace(state, VarState::Free);
                     Ok(tree)
                 }
@@ -320,10 +317,7 @@ impl<Ext: Clone> Net<Ext> {
                 // link anyway
                 self.link(a, b);
             }
-            sym!(Era | Continue, Break) | sym!(Continue, Era) => {
-                self.rewrites.era += 1;
-            }
-            sym!(Close, Break | Era) => {
+            sym!(Continue, Break | Close) | sym!(Close, Break) => {
                 self.rewrites.era += 1;
             }
             sym!(Times(a0, a1), Close) => {
@@ -335,14 +329,9 @@ impl<Ext: Clone> Net<Ext> {
                 self.link(*payload, Close);
                 self.rewrites.era += 1;
             }
-            sym!(Dup(a0, a1), Close) => {
-                self.link(*a0, Era);
-                self.link(*a1, Era);
-                self.rewrites.era += 1;
-            }
-            sym!(Times(a0, a1), Era) | sym!(Par(a0, a1), Era) | sym!(Dup(a0, a1), Era) => {
-                self.link(*a0, Era);
-                self.link(*a1, Era);
+            sym!(Par(a0, a1), Close) | sym!(Dup(a0, a1), Close) => {
+                self.link(*a0, Close);
+                self.link(*a1, Close);
                 self.rewrites.era += 1;
             }
             sym!(Times(a0, a1), Par(b0, b1)) | (Dup(a0, a1), Dup(b0, b1)) => {
@@ -406,10 +395,6 @@ impl<Ext: Clone> Net<Ext> {
                 self.link(Close, Tree::Package(package, context, FanBehavior::Expand));
                 self.rewrites.signal += 1;
             }
-            (Signal(_, payload), Era) | (Era, Signal(_, payload)) => {
-                self.link(*payload, Era);
-                self.rewrites.era += 1;
-            }
             (Signal(signal, payload), Dup(b0, b1)) | (Dup(b0, b1), Signal(signal, payload)) => {
                 let (a00, b00) = self.create_wire();
                 let (a10, b10) = self.create_wire();
@@ -417,11 +402,6 @@ impl<Ext: Clone> Net<Ext> {
                 self.link(*b0, Tree::Signal(signal.clone(), Box::new(a00)));
                 self.link(*b1, Tree::Signal(signal, Box::new(a10)));
                 self.rewrites.commute += 1;
-            }
-            (Package(_, c, FanBehavior::Propagate), Era)
-            | (Era, Package(_, c, FanBehavior::Propagate)) => {
-                self.rewrites.era += 1;
-                self.link(*c, Tree::Era);
             }
             (Package(_, c, FanBehavior::Propagate), Close)
             | (Close, Package(_, c, FanBehavior::Propagate)) => {
@@ -469,9 +449,6 @@ impl<Ext: Clone> Net<Ext> {
                 self.rewrites.resp += 1;
             }
             (External(f), a) | (a, External(f)) => self.waiting_for_reducer.push((External(f), a)),
-            (ExternalBox(_), Era) | (Era, ExternalBox(_)) => {
-                self.rewrites.era += 1;
-            }
             (ExternalBox(_), Close) | (Close, ExternalBox(_)) => {
                 self.rewrites.era += 1;
             }
@@ -514,9 +491,6 @@ impl<Ext: Clone> Net<Ext> {
                 self.rewrites.resp += 1;
             }
 
-            (_, Tree::Era) => {
-                self.rewrites.era += 1;
-            }
             (_, Tree::Close) => {
                 self.rewrites.era += 1;
             }
@@ -617,8 +591,7 @@ impl<Ext: Clone> Net<Ext> {
                     *tree = a;
                 }
             }
-            Tree::Era
-            | Tree::Close
+            Tree::Close
             | Tree::Continue
             | Tree::Break
             | Tree::Primitive(_)
@@ -662,7 +635,7 @@ impl<Ext: Clone> Net<Ext> {
                     }
                 }
             },
-            (Tree::Era, y) | (y, Tree::Era) => self.redexes.push_front((Tree::Era, y)),
+            (Tree::Close, y) | (y, Tree::Close) => self.redexes.push_front((Tree::Close, y)),
             (x, y) => self.redexes.push_back((x, y)),
         }
     }
@@ -727,7 +700,6 @@ impl<Ext: Clone> Net<Ext> {
                     number_to_string(*id)
                 }
             }
-            Tree::Era => format!("*"),
             Tree::Close => format!("close"),
             Tree::Break => format!("!"),
             Tree::Continue => format!("?"),
@@ -800,8 +772,7 @@ impl<Ext: Clone> Net<Ext> {
                     self.assert_tree_not_contains(tree, idx);
                 }
             }
-            Tree::Era
-            | Tree::Close
+            Tree::Close
             | Tree::Continue
             | Tree::Break
             | Tree::Primitive(_)
@@ -876,7 +847,7 @@ impl<Ext: Clone> Net<Ext> {
             Tree::Signal(_, payload) => self.assert_tree_valid(payload),
             Tree::Choice(context, _, _) => self.assert_tree_valid(context),
             Tree::Unbox(continuation) => self.assert_tree_valid(continuation),
-            Tree::Era | Tree::Close | Tree::Continue | Tree::Break => {
+            Tree::Close | Tree::Continue | Tree::Break => {
                 vec![]
             }
             Tree::Var(idx) => {

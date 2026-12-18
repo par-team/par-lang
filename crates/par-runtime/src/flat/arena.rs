@@ -62,15 +62,9 @@ pub const CLEANUP_SIGNAL: &str = "#close";
 impl<Ext: Clone> Default for Arena<Ext> {
     fn default() -> Self {
         Self {
-            // Node 1 is a `Close`, so external handles can dispose of values (see
-            // `Arena::close_node`). Node 0 is the empty fanout it erases into.
-            nodes: vec![
-                Global::Fanout(Index((0, 0))),
-                Global::Close {
-                    signal: Index(1),
-                    erase: Index(0),
-                },
-            ],
+            // Node 0 is a `Close`, so external handles can dispose of values (see
+            // `Arena::close_node`).
+            nodes: vec![Global::Close { signal: Index(1) }],
             // Index 0 is the sentinel used for `else` case branches. Reserve it so
             // the first real signal cannot alias the sentinel. Index 1 is the cleanup
             // signal of the `Close` node above.
@@ -104,12 +98,8 @@ impl<Ext: Clone> Arena<Ext> {
     pub fn empty_string(&self) -> Index<Ext, str> {
         Index(0)
     }
-    /// The empty fanout at node 0, which erases whatever it meets.
-    pub fn erase_node(&self) -> Index<Ext, Global<Ext>> {
-        Index(0)
-    }
     pub fn close_node(&self) -> Index<Ext, Global<Ext>> {
-        Index(1)
+        Index(0)
     }
     pub fn intern(&mut self, s: &ArcStr) -> Index<Ext, str> {
         if s.is_empty() {

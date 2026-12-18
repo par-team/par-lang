@@ -241,10 +241,11 @@ pub struct Package<Ext: Clone> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Global<Ext: Clone> {
     Variable(usize),
-    /// Compiler-inserted structural disposal for a value satisfying the `drop` constraint.
+    /// Disposes of whatever it meets: values are taken apart and their parts
+    /// closed, choices run their cleanup branch (selected by `signal`), and
+    /// replicable values are dropped.
     Close {
         signal: Str<Ext>,
-        erase: GlobalPtr<Ext>,
     },
     /// A package with its captures, which get moved into the first variable
     /// slots of its instance when it's instantiated.
@@ -755,94 +756,6 @@ impl Runtime {
         }
     }
 
-    /// Erases a duplicable node: what sharing it into an empty fanout would do,
-    /// without allocating the shared value. Loops on the last leaf, so long
-    /// lists don't grow the stack.
-    fn erase(&mut self, mut node: Node<Linked>) {
-        loop {
-            match node {
-                Node::Empty => unreachable!(),
-                Node::Shared(_) => return,
-                Node::Global(instance, global_index) => match self.arena.get(global_index) {
-                    Global::Value(
-                        Value::Break
-                        | Value::Primitive(_)
-                        | Value::ExternalFn(_)
-                        | Value::ExternalArc(_),
-                    ) => return,
-                    Global::Value(Value::Either(_, payload)) => {
-                        node = Node::Global(instance, *payload);
-                    }
-                    Global::Value(Value::Pair(a, b)) => {
-                        let (a, b) = (*a, *b);
-                        self.erase(Node::Global(instance.clone(), a));
-                        node = Node::Global(instance, b);
-                    }
-                    Global::Package(package, captures, FanBehavior::Expand) => {
-                        let (package, captures) = (*package, *captures);
-                        node =
-                            self.instantiate_package(package, Captures::Global(instance, captures));
-                    }
-                    Global::Package(_, captures, FanBehavior::Propagate) => {
-                        let Index((start, len)) = *captures;
-                        if len == 0 {
-                            return;
-                        }
-                        for i in start..start + len - 1 {
-                            self.erase(Node::Global(instance.clone(), Index(i)));
-                        }
-                        node = Node::Global(instance, Index(start + len - 1));
-                    }
-                    Global::Variable(id) => match self.erase_variable(&instance.vars.0[*id]) {
-                        Some(next) => node = next,
-                        None => return,
-                    },
-                    Global::Destruct(..) | Global::Fanout(..) | Global::Close { .. } => {
-                        panic!("Cannot erase non-duplicable global node")
-                    }
-                },
-                Node::Linear(Linear::Value(value)) => match *value {
-                    Value::Break
-                    | Value::Primitive(_)
-                    | Value::ExternalFn(_)
-                    | Value::ExternalArc(_) => {
-                        return;
-                    }
-                    Value::Either(_, payload) => node = payload,
-                    Value::Pair(a, b) => {
-                        self.erase(a);
-                        node = b;
-                    }
-                },
-                Node::Linear(Linear::Variable(slot)) => match self.erase_variable(&slot) {
-                    Some(next) => node = next,
-                    None => return,
-                },
-                Node::Linear(
-                    Linear::Request(..)
-                    | Linear::Continue
-                    | Linear::Par(..)
-                    | Linear::ShareHole(..),
-                ) => {
-                    panic!("Cannot erase non-duplicable linear node")
-                }
-            }
-        }
-    }
-
-    /// Takes a variable's node to erase it, or, if the node hasn't arrived
-    /// yet, leaves an empty fanout in the slot to erase it on arrival.
-    fn erase_variable(&mut self, slot: &Slot<Linked>) -> Option<Node<Linked>> {
-        if let Some(node) = slot.take() {
-            return Some(node);
-        }
-        let erase = Node::Global(Instance::empty(), self.arena.erase_node());
-        if let Some((other, erase)) = slot.put(erase) {
-            self.link(other, erase);
-        }
-        None
-    }
-
     // Interact-related methods
     /// Returns the redex of the last destination instead of pushing it.
     fn interact_fanout(
@@ -853,10 +766,10 @@ impl Runtime {
     ) -> Option<Redex> {
         self.rewrites.fanout += 1;
         let Index((start, len)) = destinations;
-        if len == 0 {
-            self.erase(other);
-            return None;
-        }
+        debug_assert!(
+            len > 0,
+            "fanouts have destinations; disposal goes through `Close`"
+        );
         if len == 1 {
             return Some((Node::Global(instance, Index(start)), other));
         }
@@ -1149,8 +1062,8 @@ impl Runtime {
         Ok(None)
     }
 
-    fn is_erase(&self, node: &Node<Linked>) -> bool {
-        matches!(node, Node::Global(_, index) if matches!(self.arena.get(*index), Global::Fanout(Index((_, 0)))))
+    fn is_close(&self, node: &Node<Linked>) -> bool {
+        matches!(node, Node::Global(_, index) if matches!(self.arena.get(*index), Global::Close { .. }))
     }
 
     /// Returns the redex of the payload with the branch instead of pushing it.
@@ -1168,8 +1081,8 @@ impl Runtime {
         } else {
             let branch = self.lookup_case_branch(options, self.arena.empty_string());
             let root = self.instantiate_linked_package_body(instance, branch.unwrap());
-            if self.is_erase(&root) {
-                // The `else` branch discards the value, so only the payload needs erasing.
+            if self.is_close(&root) {
+                // The `else` branch closes the value, which comes down to closing the payload.
                 return (payload, root);
             }
             // TODO: Optimize this; we're reconstructing the `Either` branch.
@@ -1333,26 +1246,19 @@ impl Runtime {
             ) => {
                 self.rewrites.fanout += 1;
             }
-            sym!(
-                NodeRef::Global(_, _, Global::Fanout(Index((_, 0)))),
-                NodeRef::Shared(_)
-            ) => {
-                self.rewrites.fanout += 1;
-            }
             sym!(NodeRef::Shared(Shared::Async(state)), other) => {
                 let mut lock = state.lock();
                 self.enqueue_to_hole(&mut *lock, other.into_node());
             }
             sym!(
-                NodeRef::Global(close_instance, _, Global::Close { erase, .. }),
+                NodeRef::Global(close_instance, close_index, Global::Close { .. }),
                 NodeRef::Global(fanout_instance, _, Global::Fanout(destinations))
             ) => {
                 self.rewrites.fanout += 1;
-                let erase = *erase;
                 for destination in *destinations {
                     self.link(
                         Node::Global(fanout_instance.clone(), destination),
-                        Node::Global(close_instance.clone(), erase),
+                        Node::Global(close_instance.clone(), close_index),
                     );
                 }
             }
@@ -1448,7 +1354,7 @@ impl Runtime {
                 NodeRef::Linear(Linear::Value(value))
             ) if matches!(
                 value.as_ref(),
-                Value::Break | Value::Primitive(_) | Value::ExternalArc(_)
+                Value::Break | Value::Primitive(_) | Value::ExternalFn(_) | Value::ExternalArc(_)
             ) =>
             {
                 self.rewrites.fanout += 1;
@@ -1458,7 +1364,12 @@ impl Runtime {
                 NodeRef::Global(
                     _,
                     _,
-                    Global::Value(Value::Break | Value::Primitive(_) | Value::ExternalArc(_))
+                    Global::Value(
+                        Value::Break
+                            | Value::Primitive(_)
+                            | Value::ExternalFn(_)
+                            | Value::ExternalArc(_)
+                    )
                 )
             ) => {
                 self.rewrites.fanout += 1;
