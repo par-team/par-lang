@@ -3,7 +3,6 @@ use num_bigint::BigInt;
 use num_integer::Integer;
 use par_runtime::external_def;
 use par_runtime::primitive::Number;
-use par_runtime::readback::Handle;
 
 external_def! {
     @core/Number.{
@@ -16,17 +15,12 @@ external_def! {
     }
 }
 
-async fn number_zero(mut handle: Handle) {
-    handle.receive().continue_();
-    handle.provide_number(&Number::Zero);
+fn number_zero((): ()) -> Number {
+    Number::Zero
 }
 
-async fn number_add(mut handle: Handle) {
-    let mut pair = handle.receive();
-    let left = pair.receive_number().await;
-    let right = pair.number().await;
-
-    let result = match (left, right) {
+fn number_add((left, right): (Number, Number)) -> Number {
+    match (left, right) {
         (Number::Zero, Number::Zero) => Number::Zero,
         (Number::Zero, Number::Int(y)) => Number::Int(y),
         (Number::Int(x), Number::Zero) => Number::Int(x),
@@ -35,17 +29,11 @@ async fn number_add(mut handle: Handle) {
         (Number::Float(x), Number::Zero) => Number::Float(x),
         (Number::Float(x), Number::Float(y)) => Number::Float(x + y),
         _ => panic!("Invalid generic number combination"),
-    };
-
-    handle.provide_number(&result);
+    }
 }
 
-async fn number_sub(mut handle: Handle) {
-    let mut pair = handle.receive();
-    let left = pair.receive_number().await;
-    let right = pair.number().await;
-
-    let result = match (left, right) {
+fn number_sub((left, right): (Number, Number)) -> Number {
+    match (left, right) {
         (Number::Zero, Number::Zero) => Number::Zero,
         (Number::Zero, Number::Int(y)) => Number::Int(-y),
         (Number::Int(x), Number::Zero) => Number::Int(x),
@@ -54,17 +42,11 @@ async fn number_sub(mut handle: Handle) {
         (Number::Float(x), Number::Zero) => Number::Float(x),
         (Number::Float(x), Number::Float(y)) => Number::Float(x - y),
         _ => panic!("Invalid generic number combination"),
-    };
-
-    handle.provide_number(&result);
+    }
 }
 
-async fn number_mul(mut handle: Handle) {
-    let mut pair = handle.receive();
-    let left = pair.receive_number().await;
-    let right = pair.number().await;
-
-    let result = match (left, right) {
+fn number_mul((left, right): (Number, Number)) -> Number {
+    match (left, right) {
         (Number::Zero, Number::Zero) => Number::Zero,
         (Number::Zero, Number::Int(_)) | (Number::Int(_), Number::Zero) => {
             Number::Int(BigInt::ZERO)
@@ -75,17 +57,11 @@ async fn number_mul(mut handle: Handle) {
         (Number::Float(x), Number::Zero) => Number::Float(x * 0.0),
         (Number::Float(x), Number::Float(y)) => Number::Float(x * y),
         _ => panic!("Invalid generic number combination"),
-    };
-
-    handle.provide_number(&result);
+    }
 }
 
-async fn number_div(mut handle: Handle) {
-    let mut pair = handle.receive();
-    let left = pair.receive_number().await;
-    let right = pair.number().await;
-
-    let result = match (left, right) {
+fn number_div((left, right): (Number, Number)) -> Number {
+    match (left, right) {
         (Number::Zero, Number::Zero) => Number::Zero,
         (Number::Zero, Number::Int(_)) => Number::Int(BigInt::ZERO),
         (Number::Int(_), Number::Zero) => Number::Int(BigInt::ZERO),
@@ -101,19 +77,13 @@ async fn number_div(mut handle: Handle) {
         (Number::Float(x), Number::Zero) => Number::Float(x / 0.0),
         (Number::Float(x), Number::Float(y)) => Number::Float(x / y),
         _ => panic!("Invalid generic number combination"),
-    };
-
-    handle.provide_number(&result);
+    }
 }
 
-async fn number_neg(mut handle: Handle) {
-    let value = handle.receive_number().await;
-
-    let result = match value {
+fn number_neg(value: Number) -> Number {
+    match value {
         Number::Zero => Number::Zero,
         Number::Int(value) => Number::Int(-value),
         Number::Float(value) => Number::Float(-value),
-    };
-
-    handle.provide_number(&result);
+    }
 }

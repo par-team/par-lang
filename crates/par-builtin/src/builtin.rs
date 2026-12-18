@@ -21,6 +21,8 @@ mod parser;
 #[cfg(not(target_family = "wasm"))]
 mod sql;
 mod string;
+#[cfg(test)]
+mod sync_tests;
 mod time;
 mod url;
 #[cfg(not(target_family = "wasm"))]

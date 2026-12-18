@@ -1,0 +1,166 @@
+//! Calling externals with their arguments delivered in different ways, to test that a
+//! synchronous external gives the same result whether it runs right away or as a future.
+
+use std::sync::Arc;
+
+use arcstr::ArcStr;
+use futures::task::{FutureObj, Spawn, SpawnError};
+
+use super::{ExternalFn, SyncCx, data_node, pair_node, take_data, value_node};
+use crate::data::Data;
+use crate::flat::arena::Arena;
+use crate::flat::reducer::Reducer;
+use crate::flat::runtime::{Linear, Node, Runtime, Slot, Value};
+use crate::linker::Linked;
+
+/// When the arguments of a test call arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// All before the call, so a synchronous external runs right away.
+    Ready,
+    /// All before the call except the very last leaf, so a synchronous external takes
+    /// everything else apart before giving it back to run as a future.
+    LastLeafLate,
+    /// All after the call.
+    Late,
+}
+
+impl Delivery {
+    pub const ALL: [Delivery; 3] = [Delivery::Ready, Delivery::LastLeafLate, Delivery::Late];
+}
+
+#[derive(Debug)]
+pub struct Call {
+    pub result: Data,
+    /// Whether the call ran right away.
+    pub sync: bool,
+}
+
+/// Calls `ext` with `args`, delivered as `delivery` says, and returns what it produced.
+pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
+    let mut arena = Arena::default();
+    let builtin_signals = ["less", "equal", "greater", "false", "true", "none", "some"];
+    for label in builtin_signals {
+        arena.intern(&ArcStr::from(label));
+    }
+    for arg in args {
+        intern_labels(&mut arena, arg);
+    }
+    let arena = Arc::new(arena);
+
+    let mut builder = Builder {
+        arena: &arena,
+        late_leaf: match delivery {
+            Delivery::LastLeafLate => args.iter().map(count_leaves).sum::<usize>().checked_sub(1),
+            _ => None,
+        },
+        leaves: 0,
+        redexes: vec![],
+    };
+    let args: Vec<_> = args
+        .iter()
+        .map(|arg| {
+            let node = builder.node(arg);
+            match delivery {
+                Delivery::Late => builder.delay(node),
+                _ => node,
+            }
+        })
+        .collect();
+    let late = builder.redexes;
+
+    let result = Arc::new(Slot::new());
+    let mut spine = Node::Linear(Linear::Variable(result.clone()));
+    for arg in args.into_iter().rev() {
+        spine = pair_node(arg, spine);
+    }
+
+    let mut runtime = Runtime::from(arena);
+    // Redexes are reduced last in, first out, so the late ones go in first.
+    runtime.redexes.extend(late);
+    runtime
+        .redexes
+        .push((value_node(Value::ExternalFn(ext)), spine));
+
+    let (mut reducer, net) = Reducer::from(runtime, Arc::new(NoSpawn), false);
+    drop(net);
+    futures::executor::block_on(reducer.run());
+
+    let result = result.take().expect("the call didn't produce anything");
+    let result = take_data(&mut SyncCx::new(&mut reducer.runtime), result, usize::MAX)
+        .unwrap_or_else(|_| panic!("the call didn't produce data"));
+    Call {
+        result,
+        sync: reducer.runtime.rewrites.ext_sync > 0,
+    }
+}
+
+struct Builder<'a> {
+    arena: &'a Arena<Linked>,
+    late_leaf: Option<usize>,
+    leaves: usize,
+    redexes: Vec<(Node<Linked>, Node<Linked>)>,
+}
+
+impl Builder<'_> {
+    fn node(&mut self, data: &Data) -> Node<Linked> {
+        match data {
+            Data::Unit | Data::Primitive(_) => {
+                let node = data_node(self.arena, data);
+                let leaf = self.leaves;
+                self.leaves += 1;
+                if self.late_leaf == Some(leaf) {
+                    self.delay(node)
+                } else {
+                    node
+                }
+            }
+            Data::Either(label, payload) => value_node(Value::Either(
+                self.arena.interned(label).unwrap(),
+                self.node(payload),
+            )),
+            Data::Pair(first, rest) => {
+                let first = self.node(first);
+                pair_node(first, self.node(rest))
+            }
+        }
+    }
+
+    /// Makes `node` arrive after the call, through a variable.
+    fn delay(&mut self, node: Node<Linked>) -> Node<Linked> {
+        let slot = Arc::new(Slot::new());
+        self.redexes
+            .push((Node::Linear(Linear::Variable(slot.clone())), node));
+        Node::Linear(Linear::Variable(slot))
+    }
+}
+
+fn count_leaves(data: &Data) -> usize {
+    match data {
+        Data::Unit | Data::Primitive(_) => 1,
+        Data::Either(_, payload) => count_leaves(payload),
+        Data::Pair(first, rest) => count_leaves(first) + count_leaves(rest),
+    }
+}
+
+fn intern_labels(arena: &mut Arena<Linked>, data: &Data) {
+    match data {
+        Data::Unit | Data::Primitive(_) => {}
+        Data::Either(label, payload) => {
+            arena.intern(label);
+            intern_labels(arena, payload);
+        }
+        Data::Pair(first, rest) => {
+            intern_labels(arena, first);
+            intern_labels(arena, rest);
+        }
+    }
+}
+
+struct NoSpawn;
+
+impl Spawn for NoSpawn {
+    fn spawn_obj(&self, _future: FutureObj<'static, ()>) -> Result<(), SpawnError> {
+        Err(SpawnError::shutdown())
+    }
+}

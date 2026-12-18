@@ -36,6 +36,7 @@ use crate::primitive::Primitive;
 
 use super::arena::*;
 use super::lock::SpinLock;
+use crate::external::{SyncCx, SyncOutcome};
 use crate::fan_behavior::FanBehavior;
 use crate::flat::stats::Rewrites;
 use crate::linker::Linked;
@@ -155,8 +156,8 @@ pub enum UserData {
     ExternalArc(ExternalArc),
 }
 
-pub(crate) type ExternalFnRet = std::pin::Pin<Box<dyn Send + std::future::Future<Output = ()>>>;
-pub(crate) type ExternalFn = fn(crate::readback::Handle) -> ExternalFnRet;
+pub type ExternalFnRet = std::pin::Pin<Box<dyn Send + std::future::Future<Output = ()>>>;
+pub use crate::external::ExternalFn;
 
 #[derive(Clone)]
 pub struct ExternalArc(pub Arc<dyn Send + Sync + Fn(crate::readback::Handle) -> ExternalFnRet>);
@@ -1197,6 +1198,24 @@ impl Runtime {
         )
     }
 
+    /// Calls an external function with the node it interacts with: right away if it's
+    /// synchronous and its arguments are there, and otherwise by returning it to the reducer
+    /// to run as a future.
+    fn call_external(
+        &mut self,
+        ext: ExternalFn,
+        other: Node<Linked>,
+    ) -> Option<(UserData, Node<Linked>)> {
+        self.rewrites.ext_call += 1;
+        match (ext.call_sync)(&mut SyncCx::new(self), other) {
+            SyncOutcome::Done => {
+                self.rewrites.ext_sync += 1;
+                None
+            }
+            SyncOutcome::Pending(other) => Some((UserData::ExternalFn(ext), other)),
+        }
+    }
+
     /// Carry out an interaction between two nodes.
     /// Returns Some if an external operation with `UserData` was attempted.
     /// and None otherwise
@@ -1524,15 +1543,13 @@ impl Runtime {
                 let Value::ExternalFn(ext) = *value else {
                     unreachable!()
                 };
-                self.rewrites.ext_call += 1;
-                return Some((UserData::ExternalFn(ext), other.into_node()));
+                return self.call_external(ext, other.into_node());
             }
             sym!(
                 NodeRef::Global(_, _, Global::Value(Value::ExternalFn(ext))),
                 other
             ) => {
-                self.rewrites.ext_call += 1;
-                return Some((UserData::ExternalFn(*ext), other.into_node()));
+                return self.call_external(*ext, other.into_node());
             }
             sym!(NodeRef::Shared(Shared::Sync(shared)), other)
                 if matches!(shared.as_ref(), SyncShared::Value(Value::ExternalFn(_))) =>
@@ -1540,8 +1557,7 @@ impl Runtime {
                 let SyncShared::Value(Value::ExternalFn(ext)) = shared.as_ref() else {
                     unreachable!()
                 };
-                self.rewrites.ext_call += 1;
-                return Some((UserData::ExternalFn(*ext), other.into_node()));
+                return self.call_external(*ext, other.into_node());
             }
             sym!(
                 NodeRef::Linear(Linear::Value(value)),
