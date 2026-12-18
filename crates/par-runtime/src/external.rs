@@ -26,7 +26,7 @@ use num_bigint::{BigInt, BigUint};
 
 use crate::data::Data;
 use crate::flat::arena::{Arena, Index};
-use crate::flat::runtime::{ExternalFnRet, Linear, Linker, Node, Runtime, Value};
+use crate::flat::runtime::{ExternalFnRet, Global, Linear, Linker, Node, Runtime, Value};
 use crate::linker::Linked;
 use crate::primitive::{Number, ParString, Primitive};
 use crate::readback::Handle;
@@ -65,18 +65,52 @@ pub enum SyncOutcome {
 /// and link its result.
 pub struct SyncCx<'a> {
     runtime: &'a mut Runtime,
+    /// The empty variable that the last value taken waits for, if it does.
+    blocker: Option<Node<Linked>>,
 }
 
 impl<'a> SyncCx<'a> {
     pub(crate) fn new(runtime: &'a mut Runtime) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            blocker: None,
+        }
+    }
+
+    /// If the call is pending because it waits for a variable to be filled, returns two
+    /// references to that variable.
+    pub(crate) fn into_blocker(self) -> Option<(Node<Linked>, Node<Linked>)> {
+        let variable = self.blocker?;
+        let other = match &variable {
+            Node::Global(instance, index) => Node::Global(instance.clone(), *index),
+            Node::Linear(Linear::Variable(slot)) => Node::Linear(Linear::Variable(slot.clone())),
+            _ => unreachable!("not a variable"),
+        };
+        Some((variable, other))
     }
 
     /// Takes apart the value in `node`, following variables that are filled, or gives back
     /// the node, if there's no value there yet.
     fn value(&mut self, node: Node<Linked>) -> Result<Value<Node<Linked>, Linked>, Node<Linked>> {
         let node = self.runtime.deref(node);
-        self.runtime.destruct(node)
+        self.runtime
+            .destruct(node)
+            .inspect_err(|node| self.blocker = self.variable(node))
+    }
+
+    /// Another reference to `node`, if it's a variable.
+    fn variable(&self, node: &Node<Linked>) -> Option<Node<Linked>> {
+        match node {
+            Node::Global(instance, index)
+                if matches!(self.arena().get(*index), Global::Variable(_)) =>
+            {
+                Some(Node::Global(instance.clone(), *index))
+            }
+            Node::Linear(Linear::Variable(slot)) => {
+                Some(Node::Linear(Linear::Variable(slot.clone())))
+            }
+            _ => None,
+        }
     }
 
     fn arena(&self) -> &Arena<Linked> {

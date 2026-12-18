@@ -1,5 +1,6 @@
 //! Calling externals with their arguments delivered in different ways, to test that a
-//! synchronous external gives the same result whether it runs right away or as a future.
+//! synchronous external gives the same result whether it runs right away, parked until
+//! its arguments come, or as a future.
 
 use std::sync::Arc;
 
@@ -9,31 +10,57 @@ use futures::task::{FutureObj, Spawn, SpawnError};
 use super::{ExternalFn, SyncCx, data_node, pair_node, take_data, value_node};
 use crate::data::Data;
 use crate::flat::arena::Arena;
+use crate::flat::lock::SpinLock;
 use crate::flat::reducer::Reducer;
-use crate::flat::runtime::{Linear, Node, Runtime, Slot, Value};
+use crate::flat::runtime::{Linear, Node, Runtime, Shared, SharedHole, Slot, Value};
 use crate::linker::Linked;
 
-/// When the arguments of a test call arrive.
+/// When and how the arguments of a test call arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
     /// All before the call, so a synchronous external runs right away.
     Ready,
-    /// All before the call except the very last leaf, so a synchronous external takes
-    /// everything else apart before giving it back to run as a future.
-    LastLeafLate,
-    /// All after the call.
-    Late,
+    /// Some after the call.
+    Late(Late, Through),
+}
+
+/// Which arguments arrive after the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Late {
+    /// Only the very last leaf, so a synchronous external takes everything else apart
+    /// before it gets stuck.
+    LastLeaf,
+    /// All arguments.
+    All,
+}
+
+/// How late arguments arrive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Through {
+    /// Through variables, so a synchronous external parks on them.
+    Variable,
+    /// Through shared holes, so a synchronous external gives everything back and runs
+    /// as a future.
+    ShareHole,
 }
 
 impl Delivery {
-    pub const ALL: [Delivery; 3] = [Delivery::Ready, Delivery::LastLeafLate, Delivery::Late];
+    pub const ALL: [Delivery; 5] = [
+        Delivery::Ready,
+        Delivery::Late(Late::LastLeaf, Through::Variable),
+        Delivery::Late(Late::All, Through::Variable),
+        Delivery::Late(Late::LastLeaf, Through::ShareHole),
+        Delivery::Late(Late::All, Through::ShareHole),
+    ];
 }
 
 #[derive(Debug)]
 pub struct Call {
     pub result: Data,
-    /// Whether the call ran right away.
+    /// Whether the call ran in the reducer, not as a future.
     pub sync: bool,
+    /// Whether the call was parked.
+    pub parked: bool,
 }
 
 /// Calls `ext` with `args`, delivered as `delivery` says, and returns what it produced.
@@ -51,8 +78,14 @@ pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
     let mut builder = Builder {
         arena: &arena,
         late_leaf: match delivery {
-            Delivery::LastLeafLate => args.iter().map(count_leaves).sum::<usize>().checked_sub(1),
+            Delivery::Late(Late::LastLeaf, _) => {
+                args.iter().map(count_leaves).sum::<usize>().checked_sub(1)
+            }
             _ => None,
+        },
+        through: match delivery {
+            Delivery::Late(_, through) => through,
+            Delivery::Ready => Through::Variable,
         },
         leaves: 0,
         redexes: vec![],
@@ -62,7 +95,7 @@ pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
         .map(|arg| {
             let node = builder.node(arg);
             match delivery {
-                Delivery::Late => builder.delay(node),
+                Delivery::Late(Late::All, _) => builder.delay(node),
                 _ => node,
             }
         })
@@ -92,12 +125,14 @@ pub fn call(ext: ExternalFn, args: &[Data], delivery: Delivery) -> Call {
     Call {
         result,
         sync: reducer.runtime.rewrites.ext_sync > 0,
+        parked: reducer.runtime.rewrites.ext_park > 0,
     }
 }
 
 struct Builder<'a> {
     arena: &'a Arena<Linked>,
     late_leaf: Option<usize>,
+    through: Through,
     leaves: usize,
     redexes: Vec<(Node<Linked>, Node<Linked>)>,
 }
@@ -126,12 +161,22 @@ impl Builder<'_> {
         }
     }
 
-    /// Makes `node` arrive after the call, through a variable.
+    /// Makes `node` arrive after the call.
     fn delay(&mut self, node: Node<Linked>) -> Node<Linked> {
-        let slot = Arc::new(Slot::new());
-        self.redexes
-            .push((Node::Linear(Linear::Variable(slot.clone())), node));
-        Node::Linear(Linear::Variable(slot))
+        match self.through {
+            Through::Variable => {
+                let slot = Arc::new(Slot::new());
+                self.redexes
+                    .push((Node::Linear(Linear::Variable(slot.clone())), node));
+                Node::Linear(Linear::Variable(slot))
+            }
+            Through::ShareHole => {
+                let hole = Arc::new(SpinLock::new(SharedHole::Unfilled(vec![])));
+                self.redexes
+                    .push((Node::Linear(Linear::ShareHole(hole.clone())), node));
+                Node::Shared(Shared::Async(hole))
+            }
+        }
     }
 }
 

@@ -10,6 +10,8 @@ pub struct Rewrites {
     pub ext_call: u64,
     /// External calls done right away, as synchronous functions. Included in `ext_call`.
     pub ext_sync: u64,
+    /// Times a synchronous external call was parked, waiting for a variable.
+    pub ext_park: u64,
     pub ext_send: u64,
     pub share_sync: u64,
     pub share_async: u64,
@@ -42,7 +44,7 @@ impl Rewrites {
             \tMatch: {}\n\
             \tInstantiate: {}\n\
             \tFanout: {}\n\
-            \tExternal Call: {} ({} sync)\n\
+            \tExternal Call: {} ({} sync, {} parks)\n\
             \tExternal Send: {}\n\
             \tShare Sync: {}\n\
             \tShare Async: {}\n\
@@ -58,6 +60,7 @@ impl Rewrites {
             self.fanout,
             self.ext_call,
             self.ext_sync,
+            self.ext_park,
             self.ext_send,
             self.share_sync,
             self.share_async,

@@ -1,9 +1,9 @@
-//! Checks that the synchronous builtins give the same results whether they run right away
-//! or as futures, waiting for their arguments.
+//! Checks that the synchronous builtins give the same results whether they run right away,
+//! parked until their arguments come, or as futures.
 
 use num_bigint::BigInt;
 use par_runtime::data::Data;
-use par_runtime::external::testing::{Delivery, call};
+use par_runtime::external::testing::{Delivery, Through, call};
 use par_runtime::primitive::{Number, Primitive};
 use par_runtime::registry::{DefinitionRef, PackageRef, get_external_fn};
 
@@ -25,15 +25,15 @@ fn check(module: &'static str, name: &'static str, args: &[Data], expected: Data
             call.result, expected,
             "{module}.{name} with arguments delivered {delivery:?}"
         );
+        let (sync, parked) = match delivery {
+            Delivery::Ready => (true, false),
+            Delivery::Late(_, Through::Variable) => (true, true),
+            Delivery::Late(_, Through::ShareHole) => (false, false),
+        };
         assert_eq!(
-            call.sync,
-            delivery == Delivery::Ready,
-            "{module}.{name} with arguments delivered {delivery:?} should run {}",
-            if delivery == Delivery::Ready {
-                "right away"
-            } else {
-                "as a future"
-            }
+            (call.sync, call.parked),
+            (sync, parked),
+            "{module}.{name} with arguments delivered {delivery:?}: (sync, parked)"
         );
     }
 }

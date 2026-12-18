@@ -372,6 +372,18 @@ pub enum Linear<Ext: Clone> {
     // This variant is similiar to Global::Variable in function
     // but is used by external tasks.
     Variable(Arc<Slot<Ext>>),
+    /// A synchronous external call waiting in the slot of a variable it needs.
+    /// Whatever fills the variable interacts with this node, and resumes the call.
+    Parked(Box<Parked<Ext>>),
+}
+
+#[derive(Debug)]
+pub struct Parked<Ext: Clone> {
+    pub(crate) ext: Ext,
+    /// The node the external was called with.
+    pub(crate) call: Node<Ext>,
+    /// The variable the call waits for, which appears somewhere in `call`.
+    pub(crate) on: Node<Ext>,
 }
 
 impl From<UserData> for Linear<Linked> {
@@ -608,6 +620,24 @@ impl Linker for Runtime {
 impl Runtime {
     // Misc methods.
     #[inline(always)]
+    /// Puts `value` into the slot of `variable`, which is a global or a linear variable,
+    /// linking it right away if the slot is already full.
+    fn put_variable(&mut self, variable: Node<Linked>, value: Node<Linked>) {
+        match variable {
+            Node::Global(instance, index) => {
+                let Global::Variable(index) = *self.arena.get(index) else {
+                    unreachable!("not a variable")
+                };
+                self.set_var(instance, index, value)
+            }
+            Node::Linear(Linear::Variable(slot)) => {
+                if let Some((a, b)) = slot.put(value) {
+                    self.link(a, b);
+                }
+            }
+            _ => unreachable!("not a variable"),
+        }
+    }
     fn set_var(&mut self, instance: Instance, index: usize, value: Node<Linked>) {
         if let Some((a, b)) = self.set_var_next(instance, index, value) {
             self.link(a, b);
@@ -722,6 +752,7 @@ impl Runtime {
                 ))))
             }
             Node::Linear(Linear::Request(..)) => None,
+            Node::Linear(Linear::Parked(..)) => None,
             Node::Linear(Linear::Continue) => None,
             Node::Linear(Linear::Par(..)) => None,
             Node::Linear(Linear::Variable(slot)) => match slot.take() {
@@ -1198,21 +1229,40 @@ impl Runtime {
         )
     }
 
-    /// Calls an external function with the node it interacts with: right away if it's
-    /// synchronous and its arguments are there, and otherwise by returning it to the reducer
-    /// to run as a future.
     fn call_external(
         &mut self,
         ext: ExternalFn,
         other: Node<Linked>,
     ) -> Option<(UserData, Node<Linked>)> {
         self.rewrites.ext_call += 1;
-        match (ext.call_sync)(&mut SyncCx::new(self), other) {
+        self.try_external(ext, other)
+    }
+
+    /// Runs an external function with the node it interacts with:
+    /// - right away, if it's synchronous and its arguments are there,
+    /// - later, if it's synchronous and waits for a variable: the call is parked in the
+    ///   variable's slot, and tried again when the variable is filled,
+    /// - and otherwise by returning it to the reducer to run as a future.
+    fn try_external(
+        &mut self,
+        ext: ExternalFn,
+        other: Node<Linked>,
+    ) -> Option<(UserData, Node<Linked>)> {
+        let mut cx = SyncCx::new(self);
+        match (ext.call_sync)(&mut cx, other) {
             SyncOutcome::Done => {
                 self.rewrites.ext_sync += 1;
                 None
             }
-            SyncOutcome::Pending(other) => Some((UserData::ExternalFn(ext), other)),
+            SyncOutcome::Pending(call) => match cx.into_blocker() {
+                Some((variable, on)) => {
+                    self.rewrites.ext_park += 1;
+                    let parked = Parked { ext, call, on };
+                    self.put_variable(variable, Node::Linear(Linear::Parked(Box::new(parked))));
+                    None
+                }
+                None => Some((UserData::ExternalFn(ext), call)),
+            },
         }
     }
 
@@ -1392,6 +1442,13 @@ impl Runtime {
                 let value = self.destruct(node).expect("Request expects a value");
                 request.send(value).unwrap();
                 self.rewrites.ext_send += 1;
+            }
+            sym!(NodeRef::Linear(Linear::Parked(parked)), value) => {
+                // The variable the call waits for is filled. Put the value back where the call
+                // will look for it, and try again.
+                let Parked { ext, call, on } = *parked;
+                self.put_variable(on, value.into_node());
+                return self.try_external(ext, call);
             }
             sym!(
                 NodeRef::Global(
@@ -1758,6 +1815,7 @@ impl Linear<Linked> {
             Linear::Request(_) => "Request".to_owned(),
             Linear::ShareHole(_) => "ShareHole".to_owned(),
             Linear::Variable(_) => "Variable".to_owned(),
+            Linear::Parked(_) => "Parked".to_owned(),
         }
     }
 }
