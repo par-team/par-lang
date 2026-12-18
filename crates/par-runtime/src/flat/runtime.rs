@@ -332,6 +332,14 @@ impl<P, Ext: Clone> Value<P, Ext> {
     }
 }
 
+impl<Ext: Clone> Value<Shared<Ext>, Ext> {
+    /// Copies a shared value into one whose children are nodes.
+    pub fn to_nodes(&self) -> Value<Node<Ext>, Ext> {
+        self.map_ref_leaves(|x| Some(Node::Shared(x.clone())))
+            .unwrap()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SyncShared<Ext: Clone> {
     Package(PackagePtr<Ext>, Box<[Shared<Ext>]>),
@@ -430,10 +438,7 @@ pub(crate) trait Linker {
                         _ => Err(Node::Global(instance, global_index)),
                     }
                 }
-                SyncShared::Value(shared) => Ok(shared
-                    .clone()
-                    .map_leaves(|x| Some(Node::Shared(x)))
-                    .unwrap()),
+                SyncShared::Value(shared) => Ok(shared.to_nodes()),
             },
             Node::Global(instance, global_index) => match self.arena().get(global_index) {
                 Global::Value(v) => Ok(v
@@ -864,6 +869,23 @@ impl Runtime {
             Node::Linear(Linear::Value(value)) => matches!(**value, Value::Either(..)),
             _ => false,
         };
+        // Whether this destructor takes apart this shared value as (6). Nothing
+        // above (6) applies to a shared pair or either.
+        let destructs_shared = |g: &Global<Linked>, node: &Node<Linked>| {
+            let Node::Shared(Shared::Sync(shared)) = node else {
+                return false;
+            };
+            matches!(
+                (g, &**shared),
+                (
+                    Global::Destruct(GlobalCont::Par(..)),
+                    SyncShared::Value(Value::Pair(..))
+                ) | (
+                    Global::Destruct(GlobalCont::Choice(..)),
+                    SyncShared::Value(Value::Either(..))
+                )
+            )
+        };
         let (ga, gb) = (global(&a), global(&b));
         match (ga, gb) {
             // (1) Expanding box-like packages, such as loop bodies.
@@ -1028,6 +1050,38 @@ impl Runtime {
                     options,
                 )));
             }
+            (Some(ga), None) if destructs_shared(ga, &b) => {
+                let Global::Destruct(destructor) = ga else {
+                    unreachable!()
+                };
+                let destructor = destructor.clone();
+                let (Node::Global(instance, _), Node::Shared(Shared::Sync(shared))) = (a, b) else {
+                    unreachable!()
+                };
+                let SyncShared::Value(value) = &*shared else {
+                    unreachable!()
+                };
+                let value = value.to_nodes();
+                return Ok(Some(
+                    self.interact_value_destruct(value, instance, destructor),
+                ));
+            }
+            (None, Some(gb)) if destructs_shared(gb, &a) => {
+                let Global::Destruct(destructor) = gb else {
+                    unreachable!()
+                };
+                let destructor = destructor.clone();
+                let (Node::Shared(Shared::Sync(shared)), Node::Global(instance, _)) = (a, b) else {
+                    unreachable!()
+                };
+                let SyncShared::Value(value) = &*shared else {
+                    unreachable!()
+                };
+                let value = value.to_nodes();
+                return Ok(Some(
+                    self.interact_value_destruct(value, instance, destructor),
+                ));
+            }
             // (4) Instantiating shared packages.
             (None, Some(gb)) if instantiates_shared(gb, &a) => {
                 let Node::Shared(Shared::Sync(shared)) = a else {
@@ -1091,6 +1145,33 @@ impl Runtime {
                 Node::Linear(Linear::Value(Box::new(Value::Either(signal, payload)))),
                 root,
             )
+        }
+    }
+
+    /// Destructures a value with a par or a choice from `instance`, returning
+    /// the last redex instead of pushing it.
+    #[inline(always)]
+    fn interact_value_destruct(
+        &mut self,
+        value: Value<Node<Linked>, Linked>,
+        instance: Instance,
+        destructor: GlobalCont<Linked>,
+    ) -> Redex {
+        match (value, destructor) {
+            (Value::Pair(a0, a1), GlobalCont::Par(b0, b1)) => {
+                self.rewrites.receive += 1;
+                self.link(a0, Node::Global(instance.clone(), b0));
+                (a1, Node::Global(instance, b1))
+            }
+            (Value::Either(signal, payload), GlobalCont::Choice(options)) => {
+                self.interact_either_choice(signal, payload, instance, options)
+            }
+            (_, GlobalCont::Unbox(_)) => {
+                unreachable!("unbox must interact with a box representation")
+            }
+            (a, b) => {
+                panic!("Unimplemented destruction between: {:?} {:?}", a, b)
+            }
         }
     }
 
@@ -1561,10 +1642,7 @@ impl Runtime {
                                 _ => Err(Node::Global(instance, global_index)),
                             }
                         }
-                        SyncShared::Value(shared) => Ok(shared
-                            .clone()
-                            .map_leaves(|x| Some(Node::Shared(x)))
-                            .unwrap()),
+                        SyncShared::Value(shared) => Ok(shared.to_nodes()),
                     },
                     NodeRef::Global(instance, _, Global::Value(v)) => Ok(v
                         .map_ref_leaves(|x| Some(Node::Global(instance.clone(), *x)))
@@ -1572,24 +1650,8 @@ impl Runtime {
                     node => Err(node.into_node()),
                 };
                 let value = value.expect("Continue expects a value");
-                match (value, destructor) {
-                    (Value::Pair(a0, a1), GlobalCont::Par(b0, b1)) => {
-                        self.rewrites.receive += 1;
-                        self.link(a0, Node::Global(instance.clone(), b0));
-                        self.link(a1, Node::Global(instance, b1));
-                    }
-                    (Value::Either(signal, payload), GlobalCont::Choice(options)) => {
-                        let (a, b) =
-                            self.interact_either_choice(signal, payload, instance, options);
-                        self.link(a, b);
-                    }
-                    (_, GlobalCont::Unbox(_)) => {
-                        unreachable!("unbox must interact with a box representation")
-                    }
-                    (a, b) => {
-                        panic!("Unimplemented destruction between: {:?} {:?}", a, b)
-                    }
-                }
+                let (a, b) = self.interact_value_destruct(value, instance, destructor);
+                self.link(a, b);
             }
             sym!(NodeRef::Linear(Linear::Continue), _other) => {
                 // we can just drop it
