@@ -43,14 +43,12 @@ use crate::linker::Linked;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::oneshot::Sender;
+use triomphe::ThinArc;
 
 pub type PackagePtr<Ext> = Index<Ext, OnceLock<Package<Ext>>>;
 pub(crate) type GlobalPtr<Ext> = Index<Ext, Global<Ext>>;
 type Redex = (Node<Linked>, Node<Linked>);
 type Str<Ext> = Index<Ext, str>;
-
-#[derive(Debug)]
-struct InstanceInner(Box<[Slot<Linked>]>);
 
 /// A place for a single node, which can be filled and emptied concurrently.
 ///
@@ -93,8 +91,8 @@ impl<Ext: Clone + Debug> Debug for Slot<Ext> {
 #[derive(Clone, Debug)]
 /// An `Instance` stores the state associated to an instance of a Global node.
 ///
-/// Instances can be cheaply cloned shallowly because they are reference counter; this creates another instance pointing to the same underyling
-/// [`InstanceInner`].
+/// Instances can be cheaply cloned shallowly because they are reference counted; this creates another
+/// instance pointing to the same slots. The reference count, the length and the slots are one allocation.
 ///
 /// They act as the backing store for Global nodes. Specifically, [`Global::Variable`] nodes
 /// are indices into the array inside the `Instance`. Each instance of a global node
@@ -108,8 +106,11 @@ impl<Ext: Clone + Debug> Debug for Slot<Ext> {
 /// At the end of the lifetime of Instances, all of them go out of scope and are eventually dropped. Because of the way
 /// the runtime is designed, all slots inside of it must be empty. This is when the `Instance` is destroyed.
 pub struct Instance {
-    vars: Arc<InstanceInner>,
+    vars: ThinArc<(), Slot<Linked>>,
 }
+
+// A thin pointer, so `Node::Global` stays small.
+const _: () = assert!(size_of::<Instance>() == size_of::<usize>());
 
 impl Instance {
     /// A shared instance with no slots, for global nodes that don't use any.
@@ -120,29 +121,18 @@ impl Instance {
 
     pub(crate) fn new(num_vars: usize) -> Self {
         Instance {
-            vars: Arc::new(InstanceInner((0..num_vars).map(|_| Slot::new()).collect())),
+            vars: ThinArc::from_header_and_iter((), (0..num_vars).map(|_| Slot::new())),
         }
     }
 
-    fn identifier(&self) -> usize {
-        (Arc::as_ptr(&self.vars) as usize >> 3) & 0xFF
+    /// The instance's variables.
+    #[inline(always)]
+    pub(crate) fn slots(&self) -> &[Slot<Linked>] {
+        &self.vars.slice
     }
-}
 
-impl Drop for InstanceInner {
-    fn drop(&mut self) {
-        // This is a debugging tool to detect leaks.
-        // However it causes a panic in certain cases when cancelling a run so it's commented for now
-        // see issue: https://github.com/par-team/par-lang/issues/165 as an example
-        // for i in self.0.lock().unwrap().as_mut().iter() {
-        //     if !i.is_none() {
-        //         panic!(
-        //             "Data was leaked in an Instance:
-        //             {i:?}
-        //         "
-        //         )
-        //     }
-        // }
+    fn identifier(&self) -> usize {
+        (self.vars.ptr() as usize >> 3) & 0xFF
     }
 }
 
@@ -472,7 +462,7 @@ pub(crate) trait Linker {
                     let global = arena.get(index);
                     match global {
                         Global::Variable(i) => {
-                            let slot = instance.vars.0.get(*i).unwrap().take();
+                            let slot = instance.slots().get(*i).unwrap().take();
                             match slot {
                                 None => {
                                     return Node::Global(instance, index);
@@ -534,7 +524,7 @@ pub(crate) trait Linker {
             Captures::Global(outer, items) => {
                 debug_assert_eq!(items.0.1, slots.0.1, "mismatched package captures");
                 for (i, (item, slot)) in items.zip(slots).enumerate() {
-                    let inner_slot = &instance.vars.0[i];
+                    let inner_slot = &instance.slots()[i];
                     let variable = match self.arena().get(item) {
                         Global::Variable(index) => Some(*index),
                         _ => None,
@@ -543,7 +533,7 @@ pub(crate) trait Linker {
                         Some(index) => {
                             // Move the captured variable's node over if it's there already,
                             // otherwise make it go to the new slot once it arrives.
-                            let outer_slot = &outer.vars.0[index];
+                            let outer_slot = &outer.slots()[index];
                             match outer_slot.take() {
                                 Some(node) => {
                                     inner_slot.put(node);
@@ -565,7 +555,7 @@ pub(crate) trait Linker {
             Captures::Shared(shared) => {
                 debug_assert_eq!(shared.len(), slots.0.1, "mismatched package captures");
                 for (i, shared) in shared.iter().enumerate() {
-                    instance.vars.0[i].put(Node::Shared(shared.clone()));
+                    instance.slots()[i].put(Node::Shared(shared.clone()));
                 }
             }
         }
@@ -653,8 +643,7 @@ impl Runtime {
         value: Node<Linked>,
     ) -> Option<Redex> {
         let slot = instance
-            .vars
-            .0
+            .slots()
             .get(index)
             .expect("Invalid index in variable!");
         slot.put(value)
@@ -728,7 +717,7 @@ impl Runtime {
                     ))))
                 }
                 Global::Variable(id) => {
-                    let slot = &instance.vars.0[*id];
+                    let slot = &instance.slots()[*id];
                     match slot.take() {
                         Some(node) => {
                             self.rewrites.share_sync += 1;

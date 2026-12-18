@@ -14,6 +14,7 @@ bytes = { version = "1.12.1", features = ["serde"] }
 bytes-utils = { version = "0.1.4", features = ["serde"] }
 inventory = "0.3.25"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
+triomphe = { version = "0.1.17", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "fs", "io-util", "io-std", "signal", "sync"] }
