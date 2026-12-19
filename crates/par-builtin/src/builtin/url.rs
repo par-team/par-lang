@@ -60,8 +60,7 @@ pub(super) fn provide_url_value(handle: Handle, url: ParsedUrl) {
                             pair.provide_string(ParString::from(value));
                         });
                     }
-                    handle.signal(literal!("end"));
-                    handle.break_();
+                    handle.signal_break(literal!("end"));
                     return;
                 }
                 "appendPath" => {

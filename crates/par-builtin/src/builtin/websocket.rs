@@ -250,8 +250,7 @@ async fn provide_reader(mut handle: Handle, mut events: mpsc::Receiver<ReaderEve
     loop {
         match handle.case().await.as_str() {
             "close" | "#close" => {
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             "read" => match events.next().await {
                 Some(ReaderEvent::Message(message)) => {
@@ -261,8 +260,7 @@ async fn provide_reader(mut handle: Handle, mut events: mpsc::Receiver<ReaderEve
                 }
                 Some(ReaderEvent::End) => {
                     handle.signal(literal!("ok"));
-                    handle.signal(literal!("end"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("end"));
                 }
                 Some(ReaderEvent::Error(error)) => {
                     handle.signal(literal!("err"));
@@ -356,8 +354,7 @@ fn to_tungstenite_message(message: DataMessage) -> Message {
 fn provide_unit_result(mut handle: Handle, result: Result<(), String>) {
     match result {
         Ok(()) => {
-            handle.signal(literal!("ok"));
-            handle.break_();
+            handle.signal_break(literal!("ok"));
         }
         Err(error) => {
             handle.signal(literal!("err"));

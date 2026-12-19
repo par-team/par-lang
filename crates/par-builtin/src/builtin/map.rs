@@ -47,8 +47,7 @@ async fn provide_map(mut handle: Handle, mut map: BTreeMap<Data, Handle>) {
                     keys.signal(literal!("item"));
                     keys.send_data(key);
                 }
-                keys.signal(literal!("end"));
-                keys.break_();
+                keys.signal_break(literal!("end"));
                 continue;
             }
             "list" | "#close" => {
@@ -58,8 +57,7 @@ async fn provide_map(mut handle: Handle, mut map: BTreeMap<Data, Handle>) {
                     pair.send_data(&key);
                     pair.link(value);
                 }
-                handle.signal(literal!("end"));
-                return handle.break_();
+                return handle.signal_break(literal!("end"));
             }
             "entry" => {
                 let key = handle.receive_data().await;
@@ -71,8 +69,7 @@ async fn provide_map(mut handle: Handle, mut map: BTreeMap<Data, Handle>) {
                             handle.link(value);
                         }
                         None => {
-                            handle.signal(literal!("none"));
-                            handle.break_();
+                            handle.signal_break(literal!("none"));
                         }
                     }
                 });

@@ -84,5 +84,5 @@ async fn poll_token_server(mut handle: crate::readback::Handle) {
 
 inventory::submit!(ExternalDef {
     path: POLL_TOKEN,
-    f: poll_token,
+    f: crate::__external_fn!(poll_token),
 });

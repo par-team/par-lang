@@ -1,0 +1,103 @@
+module Pure
+
+import @core/Nat
+import @core/Debug
+
+type UNat = recursive either {
+  .z!,
+  .s self,
+}
+
+type Tree = recursive either {
+  .leaf!,
+  .node(self) self,
+}
+
+def BuildTree: [UNat] Tree = [d] d.begin.case {
+  .z! => .leaf!,
+  .s d => .node(d.loop) d.loop,
+}
+
+type TreeStack = recursive either {
+  .end!,
+  .item(Tree) self,
+}
+
+def CountLeaves: [Tree] Nat = [t] chan out {
+  let count = 0
+  let stack: TreeStack = .item(t) .end!
+  stack.unfounded.case {
+    .end! => { out <> count }
+    .item(node) stack => {
+      node.case {
+        .leaf! => {
+          count += 1
+          stack.loop
+        }
+        .node(l) r => {
+          let stack: TreeStack = .item(l) .item(r) stack
+          stack.loop
+        }
+      }
+    }
+  }
+}
+
+def FromNat: [Nat] UNat = [n]
+  Nat.Repeat(n).begin.case {
+    .end! => .z!,
+    .step rest => .s rest.loop,
+  }
+
+// Pure linear list churn without externals in the inner loop
+type UList = recursive either {
+  .end!,
+  .item(UNat) self,
+}
+
+def Reverse: [UList] UList = [xs]
+  let acc: UList = .end! in
+  xs.begin.case {
+    .end! => acc,
+    .item(x) xs => do { let acc = .item(x) acc } in xs.loop,
+  }
+
+def RepeatReverse: [UNat, UList] UList = [times, xs]
+  times.begin.case {
+    .z! => xs,
+    .s times => do { let xs = Reverse(xs) } in times.loop,
+  }
+
+def MakeList: [UNat] UList = [n]
+  n.begin.case {
+    .z! => .end!,
+    .s n => .item(.s .z!) n.loop,
+  }
+
+def SumUList: [UList] Nat = [xs]
+  let count = 0 in
+  xs.begin.case {
+    .end! => count,
+    .item(x) xs => do {
+      x.case {
+        .z! => {}
+        .s _ => { count += 1 }
+      }
+    } in xs.loop,
+  }
+
+// Pure sharing + tree traversal (depth 19 -> 524288 leaves, 1048575 nodes)
+def TreeMain: ! = do {
+  let d = FromNat(19)
+  let t = BuildTree(d)
+  let n = CountLeaves(t)
+  Debug.Log(`PureTree leaves=#{n}`)
+} in !
+
+// Pure linear list reversal churn: 5000 elements reversed 1000 times = 5M list steps, zero externals in loop
+def ListMain: ! = do {
+  let xs = MakeList(FromNat(5000))
+  let xs = RepeatReverse(FromNat(1000), xs)
+  let n = SumUList(xs)
+  Debug.Log(`PureList len=#{n}`)
+} in !

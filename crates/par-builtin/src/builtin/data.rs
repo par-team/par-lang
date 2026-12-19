@@ -1,7 +1,9 @@
 //package: core
-use arcstr::literal;
+use std::cmp::Ordering;
+
+use par_runtime::data::Data;
 use par_runtime::external_def;
-use par_runtime::readback::Handle;
+use par_runtime::primitive::ParString;
 
 external_def! {
     @core/Data.{
@@ -10,19 +12,10 @@ external_def! {
     }
 }
 
-async fn data_to_string(mut handle: Handle) {
-    let value = handle.receive().data().await;
-    handle.provide_string(value.to_string().into());
+fn data_to_string(value: Data) -> ParString {
+    value.to_string().into()
 }
 
-async fn data_compare(mut handle: Handle) {
-    let mut pair = handle.receive();
-    let left = pair.receive_data().await;
-    let right = pair.data().await;
-    match left.cmp(&right) {
-        std::cmp::Ordering::Less => handle.signal(literal!("less")),
-        std::cmp::Ordering::Equal => handle.signal(literal!("equal")),
-        std::cmp::Ordering::Greater => handle.signal(literal!("greater")),
-    }
-    handle.break_();
+fn data_compare((left, right): (Data, Data)) -> Ordering {
+    left.cmp(&right)
 }

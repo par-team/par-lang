@@ -36,20 +36,19 @@ use crate::primitive::Primitive;
 
 use super::arena::*;
 use super::lock::SpinLock;
+use crate::external::{Missing, SyncCx, SyncOutcome};
 use crate::fan_behavior::FanBehavior;
 use crate::flat::stats::Rewrites;
 use crate::linker::Linked;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::oneshot::Sender;
+use triomphe::ThinArc;
 
 pub type PackagePtr<Ext> = Index<Ext, OnceLock<Package<Ext>>>;
 pub(crate) type GlobalPtr<Ext> = Index<Ext, Global<Ext>>;
 type Redex = (Node<Linked>, Node<Linked>);
 type Str<Ext> = Index<Ext, str>;
-
-#[derive(Debug)]
-struct InstanceInner(Box<[Slot<Linked>]>);
 
 /// A place for a single node, which can be filled and emptied concurrently.
 ///
@@ -66,6 +65,12 @@ impl<Ext: Clone> Slot<Ext> {
     #[inline(always)]
     pub(crate) fn take(&self) -> Option<Node<Ext>> {
         self.0.lock().take()
+    }
+
+    /// Runs `f` on the node in the slot, if there is one, leaving it there.
+    #[inline(always)]
+    pub(crate) fn peek<R>(&self, f: impl FnOnce(Option<&Node<Ext>>) -> R) -> R {
+        f(self.0.lock().as_ref())
     }
 
     /// Puts `node` into the slot if it's empty. If it's already full, empties
@@ -92,8 +97,8 @@ impl<Ext: Clone + Debug> Debug for Slot<Ext> {
 #[derive(Clone, Debug)]
 /// An `Instance` stores the state associated to an instance of a Global node.
 ///
-/// Instances can be cheaply cloned shallowly because they are reference counter; this creates another instance pointing to the same underyling
-/// [`InstanceInner`].
+/// Instances can be cheaply cloned shallowly because they are reference counted; this creates another
+/// instance pointing to the same slots. The reference count, the length and the slots are one allocation.
 ///
 /// They act as the backing store for Global nodes. Specifically, [`Global::Variable`] nodes
 /// are indices into the array inside the `Instance`. Each instance of a global node
@@ -107,35 +112,33 @@ impl<Ext: Clone + Debug> Debug for Slot<Ext> {
 /// At the end of the lifetime of Instances, all of them go out of scope and are eventually dropped. Because of the way
 /// the runtime is designed, all slots inside of it must be empty. This is when the `Instance` is destroyed.
 pub struct Instance {
-    vars: Arc<InstanceInner>,
+    vars: ThinArc<(), Slot<Linked>>,
 }
 
+// A thin pointer, so `Node::Global` stays small.
+const _: () = assert!(size_of::<Instance>() == size_of::<usize>());
+
 impl Instance {
+    /// A shared instance with no slots, for global nodes that don't use any.
+    pub(crate) fn empty() -> Self {
+        static EMPTY: OnceLock<Instance> = OnceLock::new();
+        EMPTY.get_or_init(|| Instance::new(0)).clone()
+    }
+
     pub(crate) fn new(num_vars: usize) -> Self {
         Instance {
-            vars: Arc::new(InstanceInner((0..num_vars).map(|_| Slot::new()).collect())),
+            vars: ThinArc::from_header_and_iter((), (0..num_vars).map(|_| Slot::new())),
         }
     }
 
-    fn identifier(&self) -> usize {
-        (Arc::as_ptr(&self.vars) as usize >> 3) & 0xFF
+    /// The instance's variables.
+    #[inline(always)]
+    pub(crate) fn slots(&self) -> &[Slot<Linked>] {
+        &self.vars.slice
     }
-}
 
-impl Drop for InstanceInner {
-    fn drop(&mut self) {
-        // This is a debugging tool to detect leaks.
-        // However it causes a panic in certain cases when cancelling a run so it's commented for now
-        // see issue: https://github.com/par-team/par-lang/issues/165 as an example
-        // for i in self.0.lock().unwrap().as_mut().iter() {
-        //     if !i.is_none() {
-        //         panic!(
-        //             "Data was leaked in an Instance:
-        //             {i:?}
-        //         "
-        //         )
-        //     }
-        // }
+    fn identifier(&self) -> usize {
+        (self.vars.ptr() as usize >> 3) & 0xFF
     }
 }
 
@@ -149,8 +152,8 @@ pub enum UserData {
     ExternalArc(ExternalArc),
 }
 
-pub(crate) type ExternalFnRet = std::pin::Pin<Box<dyn Send + std::future::Future<Output = ()>>>;
-pub(crate) type ExternalFn = fn(crate::readback::Handle) -> ExternalFnRet;
+pub type ExternalFnRet = std::pin::Pin<Box<dyn Send + std::future::Future<Output = ()>>>;
+pub use crate::external::ExternalFn;
 
 #[derive(Clone)]
 pub struct ExternalArc(pub Arc<dyn Send + Sync + Fn(crate::readback::Handle) -> ExternalFnRet>);
@@ -235,10 +238,11 @@ pub struct Package<Ext: Clone> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Global<Ext: Clone> {
     Variable(usize),
-    /// Compiler-inserted structural disposal for a value satisfying the `drop` constraint.
+    /// Disposes of whatever it meets: values are taken apart and their parts
+    /// closed, choices run their cleanup branch (selected by `signal`), and
+    /// replicable values are dropped.
     Close {
         signal: Str<Ext>,
-        erase: GlobalPtr<Ext>,
     },
     /// A package with its captures, which get moved into the first variable
     /// slots of its instance when it's instantiated.
@@ -325,6 +329,14 @@ impl<P, Ext: Clone> Value<P, Ext> {
     }
 }
 
+impl<Ext: Clone> Value<Shared<Ext>, Ext> {
+    /// Copies a shared value into one whose children are nodes.
+    pub fn to_nodes(&self) -> Value<Node<Ext>, Ext> {
+        self.map_ref_leaves(|x| Some(Node::Shared(x.clone())))
+            .unwrap()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SyncShared<Ext: Clone> {
     Package(PackagePtr<Ext>, Box<[Shared<Ext>]>),
@@ -356,6 +368,18 @@ pub enum Linear<Ext: Clone> {
     // This variant is similiar to Global::Variable in function
     // but is used by external tasks.
     Variable(Arc<Slot<Ext>>),
+    /// A synchronous external call waiting in the slot of a variable it needs.
+    /// Whatever fills the variable interacts with this node, and resumes the call.
+    Parked(Box<Parked<Ext>>),
+}
+
+#[derive(Debug)]
+pub struct Parked<Ext: Clone> {
+    pub(crate) ext: Ext,
+    /// The node the external was called with.
+    pub(crate) call: Node<Ext>,
+    /// The variable the call waits for, which appears somewhere in `call`.
+    pub(crate) on: Node<Ext>,
 }
 
 impl From<UserData> for Linear<Linked> {
@@ -423,10 +447,7 @@ pub(crate) trait Linker {
                         _ => Err(Node::Global(instance, global_index)),
                     }
                 }
-                SyncShared::Value(shared) => Ok(shared
-                    .clone()
-                    .map_leaves(|x| Some(Node::Shared(x)))
-                    .unwrap()),
+                SyncShared::Value(shared) => Ok(shared.to_nodes()),
             },
             Node::Global(instance, global_index) => match self.arena().get(global_index) {
                 Global::Value(v) => Ok(v
@@ -447,7 +468,7 @@ pub(crate) trait Linker {
                     let global = arena.get(index);
                     match global {
                         Global::Variable(i) => {
-                            let slot = instance.vars.0.get(*i).unwrap().take();
+                            let slot = instance.slots().get(*i).unwrap().take();
                             match slot {
                                 None => {
                                     return Node::Global(instance, index);
@@ -509,7 +530,7 @@ pub(crate) trait Linker {
             Captures::Global(outer, items) => {
                 debug_assert_eq!(items.0.1, slots.0.1, "mismatched package captures");
                 for (i, (item, slot)) in items.zip(slots).enumerate() {
-                    let inner_slot = &instance.vars.0[i];
+                    let inner_slot = &instance.slots()[i];
                     let variable = match self.arena().get(item) {
                         Global::Variable(index) => Some(*index),
                         _ => None,
@@ -518,7 +539,7 @@ pub(crate) trait Linker {
                         Some(index) => {
                             // Move the captured variable's node over if it's there already,
                             // otherwise make it go to the new slot once it arrives.
-                            let outer_slot = &outer.vars.0[index];
+                            let outer_slot = &outer.slots()[index];
                             match outer_slot.take() {
                                 Some(node) => {
                                     inner_slot.put(node);
@@ -540,7 +561,7 @@ pub(crate) trait Linker {
             Captures::Shared(shared) => {
                 debug_assert_eq!(shared.len(), slots.0.1, "mismatched package captures");
                 for (i, shared) in shared.iter().enumerate() {
-                    instance.vars.0[i].put(Node::Shared(shared.clone()));
+                    instance.slots()[i].put(Node::Shared(shared.clone()));
                 }
             }
         }
@@ -595,6 +616,24 @@ impl Linker for Runtime {
 impl Runtime {
     // Misc methods.
     #[inline(always)]
+    /// Puts `value` into the slot of `variable`, which is a global or a linear variable,
+    /// linking it right away if the slot is already full.
+    fn put_variable(&mut self, variable: Node<Linked>, value: Node<Linked>) {
+        match variable {
+            Node::Global(instance, index) => {
+                let Global::Variable(index) = *self.arena.get(index) else {
+                    unreachable!("not a variable")
+                };
+                self.set_var(instance, index, value)
+            }
+            Node::Linear(Linear::Variable(slot)) => {
+                if let Some((a, b)) = slot.put(value) {
+                    self.link(a, b);
+                }
+            }
+            _ => unreachable!("not a variable"),
+        }
+    }
     fn set_var(&mut self, instance: Instance, index: usize, value: Node<Linked>) {
         if let Some((a, b)) = self.set_var_next(instance, index, value) {
             self.link(a, b);
@@ -610,8 +649,7 @@ impl Runtime {
         value: Node<Linked>,
     ) -> Option<Redex> {
         let slot = instance
-            .vars
-            .0
+            .slots()
             .get(index)
             .expect("Invalid index in variable!");
         slot.put(value)
@@ -685,7 +723,7 @@ impl Runtime {
                     ))))
                 }
                 Global::Variable(id) => {
-                    let slot = &instance.vars.0[*id];
+                    let slot = &instance.slots()[*id];
                     match slot.take() {
                         Some(node) => {
                             self.rewrites.share_sync += 1;
@@ -709,6 +747,7 @@ impl Runtime {
                 ))))
             }
             Node::Linear(Linear::Request(..)) => None,
+            Node::Linear(Linear::Parked(..)) => None,
             Node::Linear(Linear::Continue) => None,
             Node::Linear(Linear::Par(..)) => None,
             Node::Linear(Linear::Variable(slot)) => match slot.take() {
@@ -758,11 +797,15 @@ impl Runtime {
         other: Node<Linked>,
     ) -> Option<Redex> {
         self.rewrites.fanout += 1;
-        let other = self.share(other).unwrap();
         let Index((start, len)) = destinations;
-        if len == 0 {
-            return None;
+        debug_assert!(
+            len > 0,
+            "fanouts have destinations; disposal goes through `Close`"
+        );
+        if len == 1 {
+            return Some((Node::Global(instance, Index(start)), other));
         }
+        let other = self.share(other).unwrap();
         let init: Index<Linked, [Global<Linked>]> = Index((start, len - 1));
         for dest in init {
             self.redexes.push((
@@ -852,6 +895,23 @@ impl Runtime {
         let is_linear_either = |node: &Node<Linked>| match node {
             Node::Linear(Linear::Value(value)) => matches!(**value, Value::Either(..)),
             _ => false,
+        };
+        // Whether this destructor takes apart this shared value as (6). Nothing
+        // above (6) applies to a shared pair or either.
+        let destructs_shared = |g: &Global<Linked>, node: &Node<Linked>| {
+            let Node::Shared(Shared::Sync(shared)) = node else {
+                return false;
+            };
+            matches!(
+                (g, &**shared),
+                (
+                    Global::Destruct(GlobalCont::Par(..)),
+                    SyncShared::Value(Value::Pair(..))
+                ) | (
+                    Global::Destruct(GlobalCont::Choice(..)),
+                    SyncShared::Value(Value::Either(..))
+                )
+            )
         };
         let (ga, gb) = (global(&a), global(&b));
         match (ga, gb) {
@@ -1017,6 +1077,38 @@ impl Runtime {
                     options,
                 )));
             }
+            (Some(ga), None) if destructs_shared(ga, &b) => {
+                let Global::Destruct(destructor) = ga else {
+                    unreachable!()
+                };
+                let destructor = destructor.clone();
+                let (Node::Global(instance, _), Node::Shared(Shared::Sync(shared))) = (a, b) else {
+                    unreachable!()
+                };
+                let SyncShared::Value(value) = &*shared else {
+                    unreachable!()
+                };
+                let value = value.to_nodes();
+                return Ok(Some(
+                    self.interact_value_destruct(value, instance, destructor),
+                ));
+            }
+            (None, Some(gb)) if destructs_shared(gb, &a) => {
+                let Global::Destruct(destructor) = gb else {
+                    unreachable!()
+                };
+                let destructor = destructor.clone();
+                let (Node::Shared(Shared::Sync(shared)), Node::Global(instance, _)) = (a, b) else {
+                    unreachable!()
+                };
+                let SyncShared::Value(value) = &*shared else {
+                    unreachable!()
+                };
+                let value = value.to_nodes();
+                return Ok(Some(
+                    self.interact_value_destruct(value, instance, destructor),
+                ));
+            }
             // (4) Instantiating shared packages.
             (None, Some(gb)) if instantiates_shared(gb, &a) => {
                 let Node::Shared(Shared::Sync(shared)) = a else {
@@ -1051,6 +1143,10 @@ impl Runtime {
         Ok(None)
     }
 
+    fn is_close(&self, node: &Node<Linked>) -> bool {
+        matches!(node, Node::Global(_, index) if matches!(self.arena.get(*index), Global::Close { .. }))
+    }
+
     /// Returns the redex of the payload with the branch instead of pushing it.
     fn interact_either_choice(
         &mut self,
@@ -1066,12 +1162,43 @@ impl Runtime {
         } else {
             let branch = self.lookup_case_branch(options, self.arena.empty_string());
             let root = self.instantiate_linked_package_body(instance, branch.unwrap());
+            if self.is_close(&root) {
+                // The `else` branch closes the value, which comes down to closing the payload.
+                return (payload, root);
+            }
             // TODO: Optimize this; we're reconstructing the `Either` branch.
             // This could make us lose sharing.
             (
                 Node::Linear(Linear::Value(Box::new(Value::Either(signal, payload)))),
                 root,
             )
+        }
+    }
+
+    /// Destructures a value with a par or a choice from `instance`, returning
+    /// the last redex instead of pushing it.
+    #[inline(always)]
+    fn interact_value_destruct(
+        &mut self,
+        value: Value<Node<Linked>, Linked>,
+        instance: Instance,
+        destructor: GlobalCont<Linked>,
+    ) -> Redex {
+        match (value, destructor) {
+            (Value::Pair(a0, a1), GlobalCont::Par(b0, b1)) => {
+                self.rewrites.receive += 1;
+                self.link(a0, Node::Global(instance.clone(), b0));
+                (a1, Node::Global(instance, b1))
+            }
+            (Value::Either(signal, payload), GlobalCont::Choice(options)) => {
+                self.interact_either_choice(signal, payload, instance, options)
+            }
+            (_, GlobalCont::Unbox(_)) => {
+                unreachable!("unbox must interact with a box representation")
+            }
+            (a, b) => {
+                panic!("Unimplemented destruction between: {:?} {:?}", a, b)
+            }
         }
     }
 
@@ -1095,6 +1222,41 @@ impl Runtime {
             Node::Global(value_instance, a1),
             Node::Global(par_instance, b1),
         )
+    }
+
+    fn call_external(
+        &mut self,
+        ext: ExternalFn,
+        other: Node<Linked>,
+    ) -> Option<(UserData, Node<Linked>)> {
+        self.rewrites.ext_call += 1;
+        self.try_external(ext, other)
+    }
+
+    /// Runs an external function with the node it interacts with:
+    /// - right away, if it's synchronous and its arguments are there,
+    /// - later, if it's synchronous and waits for a variable: the call is parked in the
+    ///   variable's slot, and tried again when the variable is filled,
+    /// - and otherwise by returning it to the reducer to run as a future.
+    fn try_external(
+        &mut self,
+        ext: ExternalFn,
+        other: Node<Linked>,
+    ) -> Option<(UserData, Node<Linked>)> {
+        match (ext.call_sync)(&mut SyncCx::new(self), other) {
+            SyncOutcome::Done => {
+                self.rewrites.ext_sync += 1;
+                None
+            }
+            SyncOutcome::Pending(call, Missing::Variable(variable)) => {
+                self.rewrites.ext_park += 1;
+                let on = variable.clone_variable();
+                let parked = Parked { ext, call, on };
+                self.put_variable(variable, Node::Linear(Linear::Parked(Box::new(parked))));
+                None
+            }
+            SyncOutcome::Pending(call, Missing::Other) => Some((UserData::ExternalFn(ext), call)),
+        }
     }
 
     /// Carry out an interaction between two nodes.
@@ -1232,15 +1394,14 @@ impl Runtime {
                 self.enqueue_to_hole(&mut *lock, other.into_node());
             }
             sym!(
-                NodeRef::Global(close_instance, _, Global::Close { erase, .. }),
+                NodeRef::Global(close_instance, close_index, Global::Close { .. }),
                 NodeRef::Global(fanout_instance, _, Global::Fanout(destinations))
             ) => {
                 self.rewrites.fanout += 1;
-                let erase = *erase;
                 for destination in *destinations {
                     self.link(
                         Node::Global(fanout_instance.clone(), destination),
-                        Node::Global(close_instance.clone(), erase),
+                        Node::Global(close_instance.clone(), close_index),
                     );
                 }
             }
@@ -1274,6 +1435,13 @@ impl Runtime {
                 let value = self.destruct(node).expect("Request expects a value");
                 request.send(value).unwrap();
                 self.rewrites.ext_send += 1;
+            }
+            sym!(NodeRef::Linear(Linear::Parked(parked)), value) => {
+                // The variable the call waits for is filled. Put the value back where the call
+                // will look for it, and try again.
+                let Parked { ext, call, on } = *parked;
+                self.put_variable(on, value.into_node());
+                return self.try_external(ext, call);
             }
             sym!(
                 NodeRef::Global(
@@ -1336,7 +1504,7 @@ impl Runtime {
                 NodeRef::Linear(Linear::Value(value))
             ) if matches!(
                 value.as_ref(),
-                Value::Break | Value::Primitive(_) | Value::ExternalArc(_)
+                Value::Break | Value::Primitive(_) | Value::ExternalFn(_) | Value::ExternalArc(_)
             ) =>
             {
                 self.rewrites.fanout += 1;
@@ -1346,7 +1514,12 @@ impl Runtime {
                 NodeRef::Global(
                     _,
                     _,
-                    Global::Value(Value::Break | Value::Primitive(_) | Value::ExternalArc(_))
+                    Global::Value(
+                        Value::Break
+                            | Value::Primitive(_)
+                            | Value::ExternalFn(_)
+                            | Value::ExternalArc(_)
+                    )
                 )
             ) => {
                 self.rewrites.fanout += 1;
@@ -1420,15 +1593,13 @@ impl Runtime {
                 let Value::ExternalFn(ext) = *value else {
                     unreachable!()
                 };
-                self.rewrites.ext_call += 1;
-                return Some((UserData::ExternalFn(ext), other.into_node()));
+                return self.call_external(ext, other.into_node());
             }
             sym!(
                 NodeRef::Global(_, _, Global::Value(Value::ExternalFn(ext))),
                 other
             ) => {
-                self.rewrites.ext_call += 1;
-                return Some((UserData::ExternalFn(*ext), other.into_node()));
+                return self.call_external(*ext, other.into_node());
             }
             sym!(NodeRef::Shared(Shared::Sync(shared)), other)
                 if matches!(shared.as_ref(), SyncShared::Value(Value::ExternalFn(_))) =>
@@ -1436,8 +1607,7 @@ impl Runtime {
                 let SyncShared::Value(Value::ExternalFn(ext)) = shared.as_ref() else {
                     unreachable!()
                 };
-                self.rewrites.ext_call += 1;
-                return Some((UserData::ExternalFn(*ext), other.into_node()));
+                return self.call_external(*ext, other.into_node());
             }
             sym!(
                 NodeRef::Linear(Linear::Value(value)),
@@ -1538,10 +1708,7 @@ impl Runtime {
                                 _ => Err(Node::Global(instance, global_index)),
                             }
                         }
-                        SyncShared::Value(shared) => Ok(shared
-                            .clone()
-                            .map_leaves(|x| Some(Node::Shared(x)))
-                            .unwrap()),
+                        SyncShared::Value(shared) => Ok(shared.to_nodes()),
                     },
                     NodeRef::Global(instance, _, Global::Value(v)) => Ok(v
                         .map_ref_leaves(|x| Some(Node::Global(instance.clone(), *x)))
@@ -1549,24 +1716,8 @@ impl Runtime {
                     node => Err(node.into_node()),
                 };
                 let value = value.expect("Continue expects a value");
-                match (value, destructor) {
-                    (Value::Pair(a0, a1), GlobalCont::Par(b0, b1)) => {
-                        self.rewrites.receive += 1;
-                        self.link(a0, Node::Global(instance.clone(), b0));
-                        self.link(a1, Node::Global(instance, b1));
-                    }
-                    (Value::Either(signal, payload), GlobalCont::Choice(options)) => {
-                        let (a, b) =
-                            self.interact_either_choice(signal, payload, instance, options);
-                        self.link(a, b);
-                    }
-                    (_, GlobalCont::Unbox(_)) => {
-                        unreachable!("unbox must interact with a box representation")
-                    }
-                    (a, b) => {
-                        panic!("Unimplemented destruction between: {:?} {:?}", a, b)
-                    }
-                }
+                let (a, b) = self.interact_value_destruct(value, instance, destructor);
+                self.link(a, b);
             }
             sym!(NodeRef::Linear(Linear::Continue), _other) => {
                 // we can just drop it
@@ -1633,6 +1784,15 @@ impl Runtime {
 }
 
 impl Node<Linked> {
+    /// Another reference to this variable, global or linear.
+    fn clone_variable(&self) -> Self {
+        match self {
+            Node::Global(instance, index) => Node::Global(instance.clone(), *index),
+            Node::Linear(Linear::Variable(slot)) => Node::Linear(Linear::Variable(slot.clone())),
+            _ => unreachable!("not a variable"),
+        }
+    }
+
     pub fn variant_name(&self) -> String {
         match self {
             Node::Empty => unreachable!(),
@@ -1657,6 +1817,7 @@ impl Linear<Linked> {
             Linear::Request(_) => "Request".to_owned(),
             Linear::ShareHole(_) => "ShareHole".to_owned(),
             Linear::Variable(_) => "Variable".to_owned(),
+            Linear::Parked(_) => "Parked".to_owned(),
         }
     }
 }

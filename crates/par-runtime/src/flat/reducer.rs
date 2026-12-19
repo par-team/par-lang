@@ -148,7 +148,7 @@ impl Reducer {
                         match (a, b) {
                             (UserData::ExternalFn(f), other) => {
                                 let handle = Handle::from_node(self.net_handle(), other);
-                                self.schedule_external(f(handle.into())).await;
+                                self.schedule_external((f.call_async)(handle.into())).await;
                             }
                             (UserData::ExternalArc(f), other) => {
                                 let handle = Handle::from_node(self.net_handle(), other);

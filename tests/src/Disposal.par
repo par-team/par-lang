@@ -1,0 +1,61 @@
+module Disposal
+
+import {
+  @core/Nat
+  @core/Option
+  @core/String
+  @core/Test
+}
+
+type Finalizer = choice {
+  .finish* => !,
+}
+
+dec Tracked : [Test, String] Finalizer
+def Tracked = [test, label] case {
+  .finish* => do { test.check(label, .true!) } in !,
+}
+
+dec Ignore : [Finalizer] !
+def Ignore = [_] !
+
+def TestIgnoredParameter: [Test] ! = [test]
+  Ignore(Tracked(test, "A parameter bound to `_` is cleaned up"))
+
+def TestDroppedOption: [Test] ! = [test] do {
+  let maybe: Option<Finalizer> = .some Tracked(test, "A resource inside a dropped option is cleaned up")
+} in !
+
+def TestDroppedInLoopExit: [Test] ! = [test] do {
+  let resource = Tracked(test, "A resource still alive when a loop exits is cleaned up")
+} in Nat.Repeat(3).begin.case {
+  .end! => !,
+  .step rest => rest.loop,
+}
+
+type Pick = either {
+  .keep Finalizer,
+  .other Finalizer,
+}
+
+def TestDiscardedByElse: [Test] ! = [test] do {
+  let pick: Pick = .other Tracked(test, "A value an `else` branch discards is cleaned up")
+  pick.case {
+    .keep finalizer => { finalizer.finish },
+    else => {},
+  }
+} in !
+
+dec Pair : [Test] (Finalizer) Finalizer
+def Pair = [test] (Tracked(test, "The kept half of a pair is used")) Tracked(test, "The unused half of a pair is cleaned up")
+
+def TestPairHalfIgnored: [Test] ! = [test] do {
+  let pair = Pair(test)
+  pair[kept]
+  kept.finish
+} in !
+
+def TestDroppedBuiltinFunction: [Test] ! = [test] do {
+  let max = box Nat.Max
+  test.check("Dropping an unused builtin function doesn't call it", .true!)
+} in !

@@ -1,0 +1,73 @@
+module Sieve
+
+import @core/Nat
+import @core/Bool
+import @core/List
+import @core/Debug
+
+type CoList<a> = iterative choice {
+	.end => !,
+	.item => (a) self,
+}
+
+dec FinFilter : [type a: share, CoList<a>, box [a] Bool, Nat] CoList<a>
+def FinFilter =
+	[type a: share, xs, f, n]
+	begin case {
+		.end => xs.end,
+		.item =>
+			do { xs.item[x] } in
+			Nat.RepeatLazy(n).begin@search.case {
+				.end! => (x) loop,
+				.step i => f(x).case {
+					.false! =>
+						do { xs.item[x] } in
+						i.next.loop@search,
+					.true! => (x) loop,
+				},
+			},
+	}
+
+dec NatNotDivides : [Nat, Nat] Bool
+def NatNotDivides =
+	[x, y]
+	Nat.Mod(x, y) != 0
+
+dec Sieve : CoList<Nat>
+def Sieve =
+	let list : CoList<Nat> =
+		let n = 2 in
+		begin case {
+			.end => !,
+			.item =>
+				let current = n in
+				let n = n + 1 in
+				(current) loop,
+		}
+	in
+	let stride = 1 in
+	begin case {
+		.end => list.end,
+		.item =>
+			do {
+				list.item[x]
+				let stride = stride * x
+				let list = FinFilter(type Nat, list, box [y] NatNotDivides(y, x), stride)
+			} in
+			(x) loop,
+	}
+
+def Main: ! = do {
+	let sieve = Sieve
+	let sum = 0
+	Nat.RepeatLazy(700).begin.case {
+		.end! => {}
+		.step i => {
+			sieve.item[prime]
+			sum += prime
+			i.next.loop
+		}
+	}
+	sieve.end
+	Debug.Log(`Sieve sum=#{sum}`)
+} in !

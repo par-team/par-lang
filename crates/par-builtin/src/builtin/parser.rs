@@ -407,8 +407,7 @@ pub(super) async fn provide_bytes_parser<R: BytesRemainder>(mut handle: Handle, 
                     ParserState::Live(remainder)
                 }
                 Ok(None) => {
-                    handle.signal(literal!("empty"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("empty"));
                 }
                 Err(err) => {
                     handle.signal(literal!("ready"));
@@ -439,8 +438,7 @@ pub(super) async fn provide_bytes_parser<R: BytesRemainder>(mut handle: Handle, 
                 ParserState::Live(mut remainder) => match handle.case().await.as_str() {
                     "close" | "#close" => match remainder.close().await {
                         Ok(()) => {
-                            handle.signal(literal!("ok"));
-                            return handle.break_();
+                            return handle.signal_break(literal!("ok"));
                         }
                         Err(err) => {
                             handle.signal(literal!("err"));
@@ -601,8 +599,7 @@ pub(super) async fn provide_string_parser<R: CharsRemainder>(mut handle: Handle,
                     ParserState::Live(remainder)
                 }
                 Ok(None) => {
-                    handle.signal(literal!("empty"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("empty"));
                 }
                 Err(err) => {
                     handle.signal(literal!("ready"));
@@ -633,8 +630,7 @@ pub(super) async fn provide_string_parser<R: CharsRemainder>(mut handle: Handle,
                 ParserState::Live(mut remainder) => match handle.case().await.as_str() {
                     "close" | "#close" => match remainder.close().await {
                         Ok(()) => {
-                            handle.signal(literal!("ok"));
-                            return handle.break_();
+                            return handle.signal_break(literal!("ok"));
                         }
                         Err(err) => {
                             handle.signal(literal!("err"));

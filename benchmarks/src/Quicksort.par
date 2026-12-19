@@ -1,0 +1,52 @@
+module Quicksort
+
+import @core/Nat
+import @core/List
+import @core/Debug
+
+dec QuicksortGo: [List<Nat>] [List<Nat>] List<Nat>
+def QuicksortGo = [input] [suffix] chan out: dual List<Nat> {
+	input.unfounded@outer
+	input.case {
+		.item(pivot) => {
+		}
+		.end => { out <> suffix }
+	}
+
+	let a = List.Builder(type Nat)
+	let b = List.Builder(type Nat)
+
+	input.begin@inner.case {
+		.item(i) => {
+			if i < pivot => {
+				b.add(i)
+				input.loop@inner
+			}
+			a.add(i)
+			input.loop@inner
+		}
+		.end => {
+			let suffix: List<Nat> = chan out {
+				let input = a.build
+				input.loop@outer
+			}
+			let suffix = .item (pivot) suffix
+			let input = b.build
+			input.loop@outer
+		}
+	}
+}
+
+dec Quicksort: [List<Nat>] List<Nat>
+def Quicksort = [x] QuicksortGo(x, .end!)
+
+def Main: ! = do {
+  let numbers = Nat.Range(1, 1500)
+  let numbers = Quicksort(numbers)
+  let count = 0
+  numbers.begin.case {
+    .item(h) => { count += 1; numbers.loop }
+    .end => {}
+  }
+  Debug.Log(`Quicksort count=#{count}`)
+} in !

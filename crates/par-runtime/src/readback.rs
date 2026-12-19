@@ -1,7 +1,8 @@
 pub use crate::data::Data;
 pub use crate::primitive::Number;
 
-use crate::primitive::{ParString, Primitive};
+use crate::external::{Output, PrimitiveType};
+use crate::primitive::ParString;
 use arcstr::ArcStr;
 use bytes::Bytes;
 use num_bigint::{BigInt, BigUint};
@@ -40,6 +41,10 @@ impl Handle {
         self.handle.signal(s)
     }
 
+    pub fn signal_break(self, s: ArcStr) {
+        self.handle.signal_break(s)
+    }
+
     pub fn send(&mut self) -> Handle {
         Handle::from(self.handle.send())
     }
@@ -60,37 +65,37 @@ impl Handle {
         Handle::from(self.handle.duplicate())
     }
 
+    /// Provides the value, and ends the session.
+    pub fn provide(self, value: impl Output) {
+        self.handle.provide(value)
+    }
+
     pub fn provide_int(self, value: BigInt) {
-        self.handle
-            .provide_primitive(Primitive::Number(Number::Int(value)))
+        self.provide(value)
     }
 
     pub fn provide_nat(self, value: BigUint) {
-        self.handle
-            .provide_primitive(Primitive::Number(Number::Int(value.into())))
+        self.provide(value)
     }
 
     pub fn provide_float(self, value: f64) {
-        self.handle
-            .provide_primitive(Primitive::Number(Number::Float(value)))
+        self.provide(value)
     }
 
     pub fn provide_string(self, value: ParString) {
-        self.handle.provide_primitive(Primitive::string(value))
+        self.provide(value)
     }
 
     pub fn provide_bytes(self, value: Bytes) {
-        self.handle.provide_primitive(Primitive::bytes(value))
+        self.provide(value)
     }
 
     pub fn provide_char(self, value: char) {
-        self.handle
-            .provide_primitive(Primitive::string(value.into()))
+        self.provide(value)
     }
 
     pub fn provide_byte(self, value: u8) {
-        self.handle
-            .provide_primitive(Primitive::bytes(Bytes::copy_from_slice(&[value])))
+        self.provide(value)
     }
 
     pub fn send_number(&mut self, value: &Number) {
@@ -109,101 +114,41 @@ impl Handle {
         self.handle.provide_data(value)
     }
 
+    /// Waits for a primitive value of type `T`.
+    pub async fn primitive<T: PrimitiveType>(self) -> T {
+        T::from_primitive(self.handle.primitive().await.unwrap())
+    }
+
     pub async fn byte(self) -> u8 {
-        let primitive = self.handle.primitive().await.unwrap();
-        let Primitive::Sequence(value) = primitive else {
-            panic!(
-                "Unexpected primitive in Handle! Expected Bytes, got {:?}",
-                primitive
-            )
-        };
-        let value = value.into_bytes();
-        assert!(value.len() == 1);
-        value.as_ref()[0]
+        self.primitive().await
     }
 
     pub async fn char(self) -> char {
-        let primitive = self.handle.primitive().await.unwrap();
-        let Primitive::Sequence(value) = primitive else {
-            panic!(
-                "Unexpected primitive in Handle! Expected String, got {:?}",
-                primitive
-            )
-        };
-        let value = value.into_string().unwrap_or_else(|value| {
-            panic!(
-                "Unexpected byte sequence in Handle! Expected String, got {:?}",
-                value
-            )
-        });
-        let mut chars = value.as_str().chars();
-        let ch = chars.next().unwrap();
-        assert!(chars.next().is_none());
-        ch
+        self.primitive().await
     }
 
     pub async fn string(self) -> ParString {
-        let primitive = self.handle.primitive().await.unwrap();
-        let Primitive::Sequence(value) = primitive else {
-            panic!(
-                "Unexpected primitive in Handle! Expected String, got {:?}",
-                primitive
-            )
-        };
-        value.into_string().unwrap_or_else(|value| {
-            panic!(
-                "Unexpected byte sequence in Handle! Expected String, got {:?}",
-                value
-            )
-        })
+        self.primitive().await
     }
 
     pub async fn bytes(self) -> Bytes {
-        match self.handle.primitive().await.unwrap() {
-            Primitive::Sequence(value) => value.into_bytes(),
-            primitive => panic!(
-                "Unexpected primitive in Handle! Expected Bytes, got {:?}",
-                primitive
-            ),
-        }
+        self.primitive().await
     }
 
     pub async fn int(self) -> BigInt {
-        match self.number().await {
-            Number::Zero => BigInt::ZERO,
-            Number::Int(value) => value,
-            number => panic!(
-                "Unexpected number in Handle! Expected Int, got {:?}",
-                number
-            ),
-        }
+        self.primitive().await
     }
 
     pub async fn float(self) -> f64 {
-        match self.number().await {
-            Number::Zero => 0.0,
-            Number::Float(value) => value,
-            number => panic!(
-                "Unexpected number in Handle! Expected Float, got {:?}",
-                number
-            ),
-        }
+        self.primitive().await
     }
 
     pub async fn nat(self) -> BigUint {
-        use num_bigint::Sign::*;
-        match self.number().await {
-            Number::Zero => BigUint::ZERO,
-            Number::Int(value) if matches!(value.sign(), NoSign | Plus) => value.into_parts().1,
-            number => panic!(
-                "Unexpected number in Handle! Expected Int, got {:?}",
-                number
-            ),
-        }
+        self.primitive().await
     }
 
     pub async fn number(self) -> Number {
-        self.handle.number().await.unwrap()
+        self.primitive().await
     }
 
     pub async fn data(self) -> Data {

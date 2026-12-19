@@ -73,8 +73,7 @@ fn provide_path(handle: Handle, path: PathBuf) {
                         provide_path(handle, p.to_path_buf());
                     }
                     None => {
-                        handle.signal(arcstr::literal!("none"));
-                        handle.break_();
+                        handle.signal_break(arcstr::literal!("none"));
                     }
                 },
                 "append" => {
@@ -99,8 +98,7 @@ fn provide_bytes_parts(mut handle: Handle, p: &Path) {
         let bytes = os_to_bytes(part);
         handle.send().provide_bytes(bytes);
     }
-    handle.signal(arcstr::literal!("end"));
-    handle.break_();
+    handle.signal_break(arcstr::literal!("end"));
 }
 
 #[cfg(unix)]
@@ -137,15 +135,13 @@ async fn provide_bytes_reader_from_async(mut handle: Handle, mut reader: impl As
     loop {
         match handle.case().await.as_str() {
             "close" | "#close" => {
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             "read" => match reader.read(&mut buf[..]).await {
                 Ok(n) => {
                     if n == 0 {
                         handle.signal(literal!("ok"));
-                        handle.signal(literal!("end"));
-                        return handle.break_();
+                        return handle.signal_break(literal!("end"));
                     }
                     handle.signal(literal!("ok"));
                     handle.signal(literal!("chunk"));
@@ -171,8 +167,7 @@ async fn provide_bytes_writer_from_async(mut handle: Handle, mut writer: impl As
                 // Try to flush pending data before closing
                 match writer.flush().await {
                     Ok(()) => {
-                        handle.signal(literal!("ok"));
-                        return handle.break_();
+                        return handle.signal_break(literal!("ok"));
                     }
                     Err(err) => {
                         handle.signal(literal!("err"));
@@ -211,8 +206,7 @@ async fn provide_bytes_writer_from_async(mut handle: Handle, mut writer: impl As
 fn provide_unit_io_result(mut handle: Handle, result: std::io::Result<()>) {
     match result {
         Ok(()) => {
-            handle.signal(literal!("ok"));
-            handle.break_();
+            handle.signal_break(literal!("ok"));
         }
         Err(err) => {
             handle.signal(literal!("err"));
@@ -249,8 +243,7 @@ fn provide_list_dir(mut handle: Handle, base: &Path, names: Vec<OsString>) {
         handle.signal(literal!("item"));
         provide_path(handle.send(), child);
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 // Directory tree node used for traverseDir
@@ -298,8 +291,7 @@ fn build_dir_tree(dir: PathBuf) -> BoxFuture<'static, Result<Vec<DirNode>, Strin
 fn provide_dir_tree<'a>(mut handle: Handle, nodes: &'a [DirNode]) {
     match nodes.split_first() {
         None => {
-            handle.signal(literal!("end"));
-            handle.break_();
+            handle.signal_break(literal!("end"));
         }
         Some((node, tail)) => match node {
             DirNode::File(path) => {
@@ -425,8 +417,7 @@ async fn os_create_dir(mut handle: Handle) {
     let path = pathbuf_from_os_path(handle.receive()).await;
     match fs::create_dir_all(&path).await {
         Ok(()) => {
-            handle.signal(literal!("ok"));
-            return handle.break_();
+            return handle.signal_break(literal!("ok"));
         }
         Err(err) => {
             handle.signal(literal!("err"));
@@ -525,8 +516,7 @@ async fn envmap_new(handle: Handle) {
                     handle.signal(literal!("item"));
                     handle.send().provide_bytes(os_to_bytes(&name));
                 }
-                handle.signal(literal!("end"));
-                return handle.break_();
+                return handle.signal_break(literal!("end"));
             }
             "list" => {
                 let vars: Vec<_> = std::env::vars_os().into_iter().collect();
@@ -536,8 +526,7 @@ async fn envmap_new(handle: Handle) {
                     pair.send().provide_bytes(os_to_bytes(&name));
                     pair.provide_bytes(os_to_bytes(&value));
                 }
-                handle.signal(literal!("end"));
-                return handle.break_();
+                return handle.signal_break(literal!("end"));
             }
             "get" => {
                 let name = handle.receive().bytes().await;
@@ -548,8 +537,7 @@ async fn envmap_new(handle: Handle) {
                         return handle.provide_bytes(bytes);
                     }
                     None => {
-                        handle.signal(literal!("none"));
-                        return handle.break_();
+                        return handle.signal_break(literal!("none"));
                     }
                 }
             }

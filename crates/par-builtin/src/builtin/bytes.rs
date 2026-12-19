@@ -80,13 +80,11 @@ async fn bytes_empty_reader(mut handle: Handle) {
     loop {
         match handle.case().await.as_str() {
             "close" | "#close" => {
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             "read" => {
                 handle.signal(literal!("ok"));
-                handle.signal(literal!("end"));
-                return handle.break_();
+                return handle.signal_break(literal!("end"));
             }
             _ => unreachable!(),
         }
@@ -99,14 +97,12 @@ async fn provide_bytes_reader_from_bytes(mut handle: Handle, bytes: Bytes) {
     loop {
         match handle.case().await.as_str() {
             "close" | "#close" => {
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             "read" => {
                 if offset >= len {
                     handle.signal(literal!("ok"));
-                    handle.signal(literal!("end"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("end"));
                 }
                 let chunk = bytes.slice(offset..len);
                 offset = len;
@@ -238,17 +234,14 @@ async fn provide_pipe_reader_writer(mut handle: Handle, state: Arc<PipeReaderSta
         match handle.case().await.as_str() {
             "close" | "#close" => {
                 if state.reader_closed() || state.error_present() {
-                    handle.signal(literal!("err"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("err"));
                 }
                 state.take_sender();
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             "flush" => {
                 if state.reader_closed() || state.error_present() {
-                    handle.signal(literal!("err"));
-                    return handle.break_();
+                    return handle.signal_break(literal!("err"));
                 }
                 handle.signal(literal!("ok"));
             }
@@ -258,8 +251,7 @@ async fn provide_pipe_reader_writer(mut handle: Handle, state: Arc<PipeReaderSta
                     handle.signal(literal!("ok"));
                     continue;
                 }
-                handle.signal(literal!("err"));
-                return handle.break_();
+                return handle.signal_break(literal!("err"));
             }
             _ => unreachable!(),
         }
@@ -297,8 +289,7 @@ async fn provide_pipe_reader_output(
                         return;
                     }
                     _ => {
-                        handle.signal(literal!("ok"));
-                        return handle.break_();
+                        return handle.signal_break(literal!("ok"));
                     }
                 }
             }
@@ -319,8 +310,7 @@ async fn provide_pipe_reader_output(
                         }
                         _ => {
                             handle.signal(literal!("ok"));
-                            handle.signal(literal!("end"));
-                            return handle.break_();
+                            return handle.signal_break(literal!("end"));
                         }
                     }
                 }

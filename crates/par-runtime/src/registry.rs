@@ -1,4 +1,4 @@
-use crate::flat::runtime::ExternalFn;
+use crate::external::ExternalFn;
 use crate::linker::{Linked, Unlinked};
 use crate::pkgid::BuiltinPackage;
 use std::collections::HashMap;
@@ -70,17 +70,29 @@ pub mod __package_ref {
 ///     }
 /// }
 /// ```
-/// Here, `package` is either `core` or `basic`, and `handler` must be the name of an async function
-/// that takes a [`Handle`](crate::readback::Handle) as the first argument,
-/// while all `arg`s would be passed as subsequent arguments.
+/// Here, `package` is either `core` or `basic`, and `handler` is the name of either:
+/// - an async function that takes a [`Handle`](crate::readback::Handle) as the first argument,
+///   while all `arg`s would be passed as subsequent arguments, or
+/// - a synchronous function of up to three [`Input`](crate::external::Input)s, returning an
+///   [`Output`](crate::external::Output), without any `arg`s. See [`crate::external`].
+///
 /// See `par-builtin/src/builtin/` for usages.
 ///
 /// The `%`-branches shown in the definition are an implementation detail and shouldn't be used.
 #[macro_export]
 macro_rules! external_def {
-    (@$pkg:ident/$($path:ident)/+.$name:ident => $f:ident($($arg:expr),*)) => {
+    (@$pkg:ident/$($path:ident)/+.$name:ident => $f:ident()) => {
+        $crate::external_def! { %def $pkg/$($path)/+.$name => $f }
+    };
+    (@$pkg:ident/$($path:ident)/+.$name:ident => $f:ident($($arg:expr),+)) => {
+        $crate::external_def! {
+            %def $pkg/$($path)/+.$name =>
+                (|handle: $crate::readback::Handle| $f(handle, $($arg),+))
+        }
+    };
+    (%def $pkg:ident/$($path:ident)/+.$name:ident => $f:expr) => {
         ::inventory::submit!($crate::registry::ExternalDef {
-            f: |handle| ::std::boxed::Box::pin($f(handle, $($arg),*)),
+            f: $crate::__external_fn!($f),
             path: {
                 let [ref path @ .., module] = [$(::core::stringify!($path)),+];
                 $crate::registry::DefinitionRef {

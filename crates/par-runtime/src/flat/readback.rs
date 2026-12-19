@@ -3,6 +3,7 @@ use super::runtime::{
     Captures, ExternalFn, Global, GlobalCont, Instance, Linear, Node, PackagePtr, Slot, Value,
 };
 use crate::data::Data;
+use crate::external::{Output, data_node, signal_index};
 use crate::flat::arena::{Arena, Index};
 use crate::flat::runtime::Linker;
 use crate::primitive::{Number, Primitive};
@@ -108,6 +109,11 @@ impl Handle {
         );
     }
 
+    pub(crate) fn provide(mut self, value: impl Output) {
+        let node = value.into_node(self.linker.arena_ref());
+        self.linker.link(self.node, node);
+    }
+
     pub fn provide_primitive(mut self, primitive: Primitive) {
         // TODO add fast variant.
         self.linker.link(
@@ -125,7 +131,7 @@ impl Handle {
     }
 
     pub fn provide_data(mut self, data: &Data) {
-        let node = self.data_node(data);
+        let node = data_node(self.linker.arena_ref(), data);
         self.linker.link(self.node, node);
     }
 
@@ -207,26 +213,21 @@ impl Handle {
 
     pub fn signal(&mut self, chosen: ArcStr) {
         let (payload, payload_h) = linked_pair();
-        let chosen = self
-            .linker
-            .arena_ref()
-            .interned(&chosen)
-            .unwrap_or_else(|| {
-                // This happens when we send a signal that the program doesn't have
-                // and that also isn't present in the types
-                // It might still be handled by an "else" branch then
-                eprintln!(
-                    "Attempted to signal a non-interned string: `{}`
-                This is most likely type error with built in definitions.
-                Sending an empty signal instead, which will always trigger an `else` branch.
-                ",
-                    chosen
-                );
-                self.linker.arena_ref().empty_string()
-            });
+        let chosen = self.intern_signal(&chosen);
         let either = Node::Linear(Linear::Value(Box::new(Value::Either(chosen, payload))));
         let choice = core::mem::replace(&mut self.node, payload_h);
         self.linker.link(choice, either);
+    }
+
+    /// Signals `chosen` and ends the session, without an intermediate variable
+    /// for the payload. Same as `signal` followed by `break_`.
+    pub fn signal_break(mut self, chosen: ArcStr) {
+        let chosen = self.intern_signal(&chosen);
+        let either = Node::Linear(Linear::Value(Box::new(Value::Either(
+            chosen,
+            Node::Linear(Linear::Value(Box::new(Value::Break))),
+        ))));
+        self.linker.link(self.node, either);
     }
 
     pub async fn case(&mut self) -> ArcStr {
@@ -281,7 +282,7 @@ impl Handle {
     /// Disposes of a value satisfying the `drop` constraint, running its cleanup branches,
     /// just like the compiler's automatic cleanup does.
     pub fn close(mut self) {
-        let close = Node::Global(Instance::new(0), self.linker.arena_ref().close_node());
+        let close = Node::Global(Instance::empty(), self.linker.arena_ref().close_node());
         self.linker.link(self.node, close)
     }
 
@@ -307,37 +308,8 @@ impl Handle {
         }
     }
 
-    fn data_node(&self, data: &Data) -> Node<Linked> {
-        match data {
-            Data::Unit => Node::Linear(Linear::Value(Box::new(Value::Break))),
-            Data::Pair(left, right) => Node::Linear(Linear::Value(Box::new(Value::Pair(
-                self.data_node(right),
-                self.data_node(left),
-            )))),
-            Data::Either(label, payload) => Node::Linear(Linear::Value(Box::new(Value::Either(
-                self.intern_signal(&label),
-                self.data_node(payload),
-            )))),
-            Data::Primitive(primitive) => {
-                Node::Linear(Linear::Value(Box::new(Value::Primitive(primitive.clone()))))
-            }
-        }
-    }
-
     fn intern_signal(&self, chosen: &ArcStr) -> Index<Linked, str> {
-        self.linker
-            .arena_ref()
-            .interned(&chosen)
-            .unwrap_or_else(|| {
-                eprintln!(
-                    "Attempted to provide non-interned signal data: `{}`
-                This is most likely a type error with built in definitions.
-                Providing an empty signal instead, which will always trigger an `else` branch.
-                ",
-                    chosen
-                );
-                self.linker.arena_ref().empty_string()
-            })
+        signal_index(self.linker.arena_ref(), chosen)
     }
 
     async fn data_from_value(&self, value: Value<Node<Linked>, Linked>) -> Result<Data> {

@@ -1,5 +1,6 @@
 pub mod data;
 mod executor;
+pub mod external;
 pub mod fan_behavior;
 pub mod flat;
 pub mod linker;

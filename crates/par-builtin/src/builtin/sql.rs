@@ -254,8 +254,7 @@ async fn db_query(mut handle: Handle, pool: AnyPool, sql: String, params: Vec<Da
             // Stream exhausted: .end .ok!
             None => {
                 handle.signal(literal!("end"));
-                handle.signal(literal!("ok"));
-                return handle.break_();
+                return handle.signal_break(literal!("ok"));
             }
             // Mid-result failure: .end .err
             Some(Err(err)) => {
@@ -340,8 +339,7 @@ async fn provide_transaction(mut handle: Handle, mut tx: Transaction<'static, An
             "commit" => {
                 match timeout(OP_TIMEOUT, tx.commit()).await {
                     Ok(Ok(())) => {
-                        handle.signal(literal!("ok"));
-                        handle.break_();
+                        handle.signal_break(literal!("ok"));
                     }
                     Ok(Err(err)) => {
                         handle.signal(literal!("err"));
@@ -359,8 +357,7 @@ async fn provide_transaction(mut handle: Handle, mut tx: Transaction<'static, An
             "rollback" | "#close" => {
                 match timeout(OP_TIMEOUT, tx.rollback()).await {
                     Ok(Ok(())) => {
-                        handle.signal(literal!("ok"));
-                        handle.break_();
+                        handle.signal_break(literal!("ok"));
                     }
                     Ok(Err(err)) => {
                         handle.signal(literal!("err"));
@@ -508,8 +505,7 @@ fn provide_row(mut handle: Handle, cells: &[(String, Data)]) {
         pair.send().provide_string(ParString::from(name.clone()));
         pair.provide_data(value);
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 // Provide a `List<Row>`.
@@ -518,8 +514,7 @@ fn provide_rows(mut handle: Handle, rows: &[Vec<(String, Data)>]) {
         handle.signal(literal!("item"));
         provide_row(handle.send(), cells);
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 fn row_to_cells(row: &AnyRow) -> Result<Vec<(String, Data)>, String> {

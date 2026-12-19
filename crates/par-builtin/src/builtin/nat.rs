@@ -7,6 +7,7 @@ use num_traits::{Pow, Zero};
 use par_core::frontend::{ExternalTypeDef, PrimitiveType, Type};
 use par_core::source::Span;
 use par_runtime::external_def;
+use par_runtime::primitive::ParString;
 use par_runtime::readback::Handle;
 use par_runtime::registry::{DefinitionRef, PackageRef};
 
@@ -35,39 +36,28 @@ external_def! {
     }
 }
 
-async fn nat_mod(mut handle: Handle) {
-    let x = handle.receive().nat().await;
-    let y = handle.receive().nat().await;
-    handle.provide_nat(if y.is_zero() { y } else { x % y });
+fn nat_mod(x: BigUint, y: BigUint) -> BigUint {
+    if y.is_zero() { y } else { x % y }
 }
 
-async fn nat_min(mut handle: Handle) {
-    let x = handle.receive().nat().await;
-    let y = handle.receive().nat().await;
-    handle.provide_nat(x.min(y));
+fn nat_min(x: BigUint, y: BigUint) -> BigUint {
+    x.min(y)
 }
 
-async fn nat_max(mut handle: Handle) {
-    let x = handle.receive().nat().await;
-    let y = handle.receive().int().await;
+fn nat_max(x: BigUint, y: BigInt) -> BigUint {
     // max of int and nat is always nat, so we can ignore the sign.
     let (_sign, max) = BigInt::from(x).max(y).into_parts();
-    handle.provide_nat(max);
+    max
 }
 
-async fn nat_clamp(mut handle: Handle) {
-    let int = handle.receive().int().await;
-    let min = handle.receive().nat().await;
-    let max = handle.receive().nat().await;
+fn nat_clamp(int: BigInt, min: BigUint, max: BigUint) -> BigUint {
     // int clamped to two nats is always nat, so we can ignore the sign.
     let (_sign, clamped) = int.min(max.into()).max(min.into()).into_parts();
-    handle.provide_nat(clamped);
+    clamped
 }
 
-async fn nat_pow(mut handle: Handle) {
-    let base = handle.receive().nat().await;
-    let exponent = handle.receive().nat().await;
-    handle.provide_nat(base.pow(exponent));
+fn nat_pow(base: BigUint, exponent: BigUint) -> BigUint {
+    base.pow(exponent)
 }
 
 async fn nat_repeat(mut handle: Handle) {
@@ -76,8 +66,7 @@ async fn nat_repeat(mut handle: Handle) {
         handle.signal(literal!("step"));
         n.dec();
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
 async fn nat_repeat_lazy(mut handle: Handle) {
@@ -98,8 +87,7 @@ fn nat_repeat_lazy_inner(mut handle: Handle, n: BigUint) {
             }
         });
     } else {
-        handle.signal(literal!("end"));
-        handle.break_();
+        handle.signal_break(literal!("end"));
     }
 }
 
@@ -113,20 +101,9 @@ async fn nat_range(mut handle: Handle) {
         handle.send().provide_nat(i.clone());
         i += 1u32;
     }
-    handle.signal(literal!("end"));
-    handle.break_();
+    handle.signal_break(literal!("end"));
 }
 
-async fn nat_from_string(mut handle: Handle) {
-    let string = handle.receive().string().await;
-    match string.as_str().parse::<BigUint>() {
-        Ok(num) => {
-            handle.signal(literal!("some"));
-            handle.provide_nat(num);
-        }
-        Err(_) => {
-            handle.signal(literal!("none"));
-            handle.break_();
-        }
-    };
+fn nat_from_string(string: ParString) -> Option<BigUint> {
+    string.as_str().parse().ok()
 }
