@@ -86,7 +86,11 @@ fn append_path(url: &mut ParsedUrl, segment: &str) {
         return;
     }
 
-    let parts: Vec<&str> = segment.split('/').filter(|part| !part.is_empty()).collect();
+    // `push` ignores the dot segments
+    let parts: Vec<&str> = segment
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "." | ".."))
+        .collect();
     if parts.is_empty() || url.cannot_be_a_base() {
         return;
     }
@@ -96,7 +100,40 @@ fn append_path(url: &mut ParsedUrl, segment: &str) {
     }
 
     let mut segments = url.path_segments_mut().expect("base URL");
+    // a trailing slash is an empty last segment
+    segments.pop_if_empty();
     for part in parts {
         segments.push(part);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_path_adds_one_slash() {
+        for (base, segment, expected) in [
+            ("http://example.com", "docs", "http://example.com/docs"),
+            ("http://example.com/", "docs", "http://example.com/docs"),
+            ("http://example.com/api", "v1", "http://example.com/api/v1"),
+            ("http://example.com/api/", "v1", "http://example.com/api/v1"),
+            (
+                "http://example.com/api/",
+                "/v1/me/",
+                "http://example.com/api/v1/me",
+            ),
+            (
+                "http://example.com/api/?q=1#top",
+                "v1",
+                "http://example.com/api/v1?q=1#top",
+            ),
+            ("http://example.com/api/", "", "http://example.com/api/"),
+            ("http://example.com/api/", "..", "http://example.com/api/"),
+        ] {
+            let mut url = ParsedUrl::parse(base).unwrap();
+            append_path(&mut url, segment);
+            assert_eq!(url.as_str(), expected, "{base} + {segment:?}");
+        }
     }
 }
